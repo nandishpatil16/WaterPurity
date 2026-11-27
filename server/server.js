@@ -325,13 +325,14 @@ function checkAlerts(stationId, reading) {
   }
 
   if (reading.turbidity !== undefined && reading.turbidity > LIMITS.turbidity.max) {
+    const turbCondition = reading.turbidity > 5.0 ? 'dirty' : 'cloudy';
     upsertAlert(
       station,
       now,
       'Turbidity',
-      'Turbidity above limit',
-      `Turbidity ${reading.turbidity} NTU exceeds the ${LIMITS.turbidity.max} NTU limit — water is visibly cloudy.`,
-      `${reading.turbidity} NTU`
+      `Water is ${turbCondition} (Turbidity above limit)`,
+      `Turbidity ${reading.turbidity} NTU exceeds the ${LIMITS.turbidity.max} NTU limit — water is visibly ${turbCondition}.`,
+      `${reading.turbidity} NTU (${turbCondition})`
     );
     alertsMutated = true;
   }
