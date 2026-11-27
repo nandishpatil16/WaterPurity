@@ -69,7 +69,7 @@ const adminState = {
   currentPh: null,
   speed: 'natural',
   noiseEnabled: true,
-  autoFallbackEmit: true,
+  autoFallbackEmit: false, // Never show ESP32 Online unless hardware actually posts (or user opts in)
   autoClearPhAlerts: true,
   lastStepAt: null,
   lastHardwareAt: 0,

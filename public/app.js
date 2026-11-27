@@ -843,9 +843,13 @@ function syncAdminLiveReadout() {
   if (tgtEl) tgtEl.textContent = st.enabled ? `${Number(st.targetPh).toFixed(2)} pH` : 'Off';
 
   const statusEl = document.getElementById('admRampStatus');
+  const sidOnline = S.stations[sid] ? isStationOnline(S.stations[sid]) : st.stationOnline;
   if (statusEl) {
     if (!st.enabled) {
       statusEl.textContent = 'Hardware Sensor';
+      statusEl.className = 'admin-stat-val sub';
+    } else if (!sidOnline && !st.autoFallbackEmit) {
+      statusEl.textContent = `Armed (${Number(st.targetPh).toFixed(1)} · waiting for ESP32)`;
       statusEl.className = 'admin-stat-val sub';
     } else if (livePh !== null && livePh !== undefined && Math.abs(livePh - st.targetPh) > 0.12) {
       statusEl.textContent = `Moving → ${Number(st.targetPh).toFixed(1)}`;
@@ -858,9 +862,7 @@ function syncAdminLiveReadout() {
 
   const stnEl = document.getElementById('admStationStatus');
   if (stnEl) {
-    const stnObj = S.stations[sid];
-    const on = stnObj ? isStationOnline(stnObj) : st.stationOnline;
-    stnEl.textContent = `${sid} · ${on ? 'Online' : 'Standby'}`;
+    stnEl.textContent = sidOnline ? `${sid} · Online` : 'ESP32 Offline';
   }
 }
 

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Water Community IoT Network</title>
-  <link rel="stylesheet" href="style.css?v=2.5" />
+  <link rel="stylesheet" href="style.css?v=2.6" />
   <!-- Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
 </head>
@@ -354,8 +354,8 @@
               <span>Clear pH warning when back in 6.5–8.5</span>
             </label>
             <label class="admin-check">
-              <input type="checkbox" id="adminFallbackCheck" checked />
-              <span>Keep station live if ESP32 pauses</span>
+              <input type="checkbox" id="adminFallbackCheck" />
+              <span>Offline fallback (emit without ESP32)</span>
             </label>
           </div>
 
@@ -459,6 +459,6 @@
 
 </main>
 
-<script src="app.js?v=2.5"></script>
+<script src="app.js?v=2.6"></script>
 </body>
 </html>
