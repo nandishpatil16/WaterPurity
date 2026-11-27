@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Water Community IoT Network</title>
-  <link rel="stylesheet" href="style.css?v=2.4" />
+  <link rel="stylesheet" href="style.css?v=2.5" />
   <!-- Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
 </head>
@@ -249,24 +249,6 @@
         </div>
         <button class="btn-primary" onclick="saveSettings()">Save Settings</button>
       </div>
-      <div class="card settings-card">
-        <div class="settings-title">API Endpoints</div>
-        <div class="endpoint-row">
-          <span class="method post">POST</span>
-          <code id="apiEndpoint">/api/data</code>
-          <p class="endpoint-desc">ESP32 sends JSON: <code>{ stationId, ph, tds, turbidity, temperature }</code></p>
-        </div>
-        <div class="endpoint-row">
-          <span class="method get">GET</span>
-          <code>/api/snapshot</code>
-          <p class="endpoint-desc">Full dashboard state snapshot.</p>
-        </div>
-        <div class="endpoint-row">
-          <span class="method get">GET</span>
-          <code>/api/alerts</code>
-          <p class="endpoint-desc">All alerts (including acknowledged).</p>
-        </div>
-      </div>
 
       <!-- ── Administrator Panel Card ── -->
       <div class="card settings-card admin-card" id="adminAccessCard">
@@ -453,11 +435,30 @@
           </div>
         </div>
       </div>
+
+      <div class="card settings-card" style="grid-column: 1 / -1">
+        <div class="settings-title">API Endpoints</div>
+        <div class="endpoint-row">
+          <span class="method post">POST</span>
+          <code id="apiEndpoint">/api/data</code>
+          <p class="endpoint-desc">ESP32 sends JSON: <code>{ stationId, ph, tds, turbidity, temperature }</code></p>
+        </div>
+        <div class="endpoint-row">
+          <span class="method get">GET</span>
+          <code>/api/snapshot</code>
+          <p class="endpoint-desc">Full dashboard state snapshot.</p>
+        </div>
+        <div class="endpoint-row">
+          <span class="method get">GET</span>
+          <code>/api/alerts</code>
+          <p class="endpoint-desc">All alerts (including acknowledged).</p>
+        </div>
+      </div>
     </div>
   </div>
 
 </main>
 
-<script src="app.js?v=2.4"></script>
+<script src="app.js?v=2.5"></script>
 </body>
 </html>

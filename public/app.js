@@ -806,8 +806,10 @@ async function adminFetch(url, options = {}) {
 }
 
 function setAdminViewUnlocked(unlocked) {
+  const cardEl = document.getElementById('adminAccessCard');
   const lockedEl = document.getElementById('adminLockedView');
   const unlockedEl = document.getElementById('adminUnlockedView');
+  if (cardEl) cardEl.classList.toggle('unlocked', unlocked);
   if (lockedEl) lockedEl.style.display = unlocked ? 'none' : '';
   if (unlockedEl) unlockedEl.style.display = unlocked ? '' : 'none';
 }
@@ -1191,6 +1193,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Admin Panel handlers (stays dormant unless password unlocked)
   initAdminPanel();
+
+  // Support direct links (/admin or /settings or #admin)
+  const routePath = window.location.pathname.toLowerCase();
+  const routeHash = window.location.hash.toLowerCase();
+  if (routePath === '/admin' || routeHash === '#admin') {
+    navigateTo('settings');
+    setTimeout(() => {
+      document.getElementById('adminAccessCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (!adminToken) document.getElementById('adminPassInput')?.focus();
+    }, 60);
+  } else if (routePath === '/settings' || routeHash === '#settings') {
+    navigateTo('settings');
+  }
 
   // 1. Initial empty render
   renderDashboard();

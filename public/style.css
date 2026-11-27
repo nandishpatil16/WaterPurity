@@ -549,7 +549,7 @@ body {
 .method.get  { background: var(--blue-100); color: #1e40af; }
 
 /* ─── Administrator Panel ────────────────────────────────────── */
-.admin-card { grid-column: 1 / -1; }
+.admin-card.unlocked { grid-column: 1 / -1; }
 
 .admin-lock-box {
   display: flex;

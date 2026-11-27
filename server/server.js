@@ -18,6 +18,12 @@ const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 app.use(express.json());
+
+app.get(['/', '/admin', '/settings'], (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.sendFile(path.join(__dirname, '../public/index.html'));
+});
+
 app.use(express.static(path.join(__dirname, '../public')));
 
 // ─── In-memory stores ───────────────────────────────────────────────────────
