@@ -176,7 +176,26 @@ function updateSparkline(chart, histArr) {
 }
 
 // ─── Render Dashboard ─────────────────────────────────────────────
-function renderDashboard() {
+function computeOverallWQI() {
+  const wqiValues = Object.values(S.latest).filter(r => r && r.wqi !== undefined).map(r => r.wqi);
+  return wqiValues.length
+    ? Math.round((wqiValues.reduce((a, b) => a + b, 0) / wqiValues.length) * 10) / 10
+    : null;
+}
+
+function getSensorMeta() {
+  return [
+    { key: 'ph',        label: 'pH Level',               dot: 'dot-blue',   unit: 'pH',  limitTxt: `Safe ${S.limits.ph.min}–${S.limits.ph.max} pH`,      descFn: ph => phLabel(ph) },
+    { key: 'tds',       label: 'Total Dissolved Solids', dot: 'dot-orange', unit: 'ppm', limitTxt: `Safe ${S.limits.tds.min}–${S.limits.tds.max} ppm`,    descFn: tds => tdsLabel(tds, S.limits) },
+    { key: 'turbidity', label: 'Turbidity',              dot: 'dot-teal',   unit: 'NTU', limitTxt: `Safe 0–${S.limits.turbidity.max} NTU`,                descFn: t => turbLabel(t, S.limits) },
+  ];
+}
+
+function allStationCardsMounted(stationIds) {
+  return stationIds.length > 0 && stationIds.every(sid => document.getElementById(`card-${sid}-ph`));
+}
+
+function renderDashboard(incrementalIfMounted = false) {
   const stationIds = Object.keys(S.stations);
   const hasData    = stationIds.length > 0;
 
@@ -192,15 +211,19 @@ function renderDashboard() {
     return;
   }
 
-  // Aggregate latest values across stations for summary cards
-  const allLatest = Object.values(S.latest);
-  const wqiValues = allLatest.filter(r => r.wqi !== undefined).map(r => r.wqi);
-  const overallWQI = wqiValues.length
-    ? Math.round((wqiValues.reduce((a, b) => a + b, 0) / wqiValues.length) * 10) / 10
-    : null;
-
+  const overallWQI = computeOverallWQI();
   updateStatusBar({ overallWQI, stationIds });
-  renderSensorCards(allLatest);
+
+  if (incrementalIfMounted && allStationCardsMounted(stationIds)) {
+    stationIds.forEach(sid => {
+      const r = S.latest[sid];
+      if (!r) return;
+      ['ph', 'tds', 'turbidity'].forEach(key => updateSensorCard(sid, key, r));
+    });
+  } else {
+    renderSensorCards();
+  }
+
   renderGauge(overallWQI);
   renderDashAlerts();
 }
@@ -236,25 +259,22 @@ function updateStatusBar(opts) {
 }
 
 // ─── Sensor Cards ─────────────────────────────────────────────────
-function renderSensorCards(allLatest) {
+function formatSensorValue(key, val) {
+  if (val === undefined || val === null) return '—';
+  return (key === 'ph' || key === 'turbidity') ? Number(val).toFixed(2) : Math.round(val);
+}
+
+function renderSensorCards() {
   const container = document.getElementById('sensorCards');
-  // For each sensor type, show its latest across stations
-  // (For multi-station, show per-station cards; for now show first station with all sensors)
   const stationIds = Object.keys(S.stations);
   if (!stationIds.length) { container.innerHTML = ''; return; }
 
+  const sensors = getSensorMeta();
   let html = '';
 
   stationIds.forEach(sid => {
-    const r     = S.latest[sid];
-    const stn   = S.stations[sid];
+    const r = S.latest[sid];
     if (!r) return;
-
-    const sensors = [
-      { key: 'ph',        label: 'pH Level',              dot: 'dot-blue',   unit: 'pH',  limitTxt: `Safe ${S.limits.ph.min}–${S.limits.ph.max} pH`,      descFn: ph => phLabel(ph) },
-      { key: 'tds',       label: 'Total Dissolved Solids', dot: 'dot-orange', unit: 'ppm', limitTxt: `Safe ${S.limits.tds.min}–${S.limits.tds.max} ppm`,    descFn: tds => tdsLabel(tds, S.limits) },
-      { key: 'turbidity', label: 'Turbidity',              dot: 'dot-teal',   unit: 'NTU', limitTxt: `Safe 0–${S.limits.turbidity.max} NTU`,                descFn: t => turbLabel(t, S.limits) },
-    ];
 
     sensors.forEach(({ key, label, dot, unit, limitTxt, descFn }) => {
       const val  = r[key];
@@ -273,16 +293,16 @@ function renderSensorCards(allLatest) {
       <span class="sensor-dot ${dot}"></span>
       ${label}
     </div>
-    <span class="${safe ? 'safe-badge' : 'unsafe-badge'}">
+    <span class="${safe ? 'safe-badge' : 'unsafe-badge'}" id="badge-${sid}-${key}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
       ${safe ? 'Safe' : 'Warning'}
     </span>
   </div>
   <div class="sensor-limit">${limitTxt}</div>
   <div class="sensor-value-row">
-    <span class="sensor-value">${val !== undefined ? (key === 'ph' ? val.toFixed(2) : key === 'turbidity' ? val.toFixed(2) : Math.round(val)) : '—'}</span>
+    <span class="sensor-value">${formatSensorValue(key, val)}</span>
     <span class="sensor-unit">${val !== undefined ? unit : ''}</span>
-    ${deltaStr ? `<span class="sensor-delta ${deltaClass}">${deltaStr}</span>` : ''}
+    <span class="sensor-delta ${deltaClass}" ${deltaStr ? '' : 'style="display:none"'}>${deltaStr}</span>
   </div>
   <div class="sensor-desc" id="desc-${sid}-${key}">${val !== undefined ? descFn(val) : 'Waiting for data...'}</div>
   <div class="sparkline-wrap">
@@ -319,18 +339,39 @@ function updateSensorCard(sid, key, reading) {
   const hist = S.history[sid]?.[key] || [];
   const prev = hist.length >= 2 ? hist[hist.length - 2]?.value : null;
   const delta = (val !== undefined && prev !== null) ? (val - prev) : null;
+  const meta = getSensorMeta().find(m => m.key === key);
 
-  // Update value text
+  // Update value + unit text
   const valEl = document.querySelector(`#card-${sid}-${key} .sensor-value`);
-  if (valEl && val !== undefined) {
-    valEl.textContent = key === 'ph' ? val.toFixed(2) : key === 'turbidity' ? val.toFixed(2) : Math.round(val);
+  if (valEl) valEl.textContent = formatSensorValue(key, val);
+
+  const unitEl = document.querySelector(`#card-${sid}-${key} .sensor-unit`);
+  if (unitEl && meta) unitEl.textContent = val !== undefined ? meta.unit : '';
+
+  // Update safe/warning badge
+  const badgeEl = document.getElementById(`badge-${sid}-${key}`);
+  if (badgeEl) {
+    const safe = val !== undefined ? safeStatus(key, val, S.limits) : true;
+    badgeEl.className = safe ? 'safe-badge' : 'unsafe-badge';
+    badgeEl.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> ${safe ? 'Safe' : 'Warning'}`;
+  }
+
+  // Update description text
+  const descEl = document.getElementById(`desc-${sid}-${key}`);
+  if (descEl && meta) {
+    descEl.textContent = val !== undefined ? meta.descFn(val) : 'Waiting for data...';
   }
 
   // Update delta
   const deltaEl = document.querySelector(`#card-${sid}-${key} .sensor-delta`);
-  if (deltaEl && delta !== null) {
-    deltaEl.textContent = `${delta > 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(2)}`;
-    deltaEl.className = `sensor-delta ${delta < 0 ? 'neg' : ''}`;
+  if (deltaEl) {
+    if (delta !== null) {
+      deltaEl.style.display = '';
+      deltaEl.textContent = `${delta > 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(2)}`;
+      deltaEl.className = `sensor-delta ${delta < 0 ? 'neg' : ''}`;
+    } else {
+      deltaEl.style.display = 'none';
+    }
   }
 
   // Updated time
@@ -556,6 +597,7 @@ function navigateTo(page) {
   if (page === 'alerts')   renderAlertsPage();
   if (page === 'analytics') { buildAnalyticsStationSelect(); renderAnalyticsChart(); }
   if (page === 'history')  renderHistoryTable();
+  if (page === 'settings') onSettingsOpened();
 }
 
 // ─── Data Sync (REST Snapshot + Polling Fallback) ──────────────────
@@ -583,14 +625,19 @@ function applySnapshotData(d) {
   S.limits  = d.limits || S.limits;
 
   // Sync history table rows if empty
-  if (S.historyRows.length === 0 && d.latest) {
-    Object.values(d.latest).forEach(r => {
-      if (r && r.timestamp) S.historyRows.push(r);
-    });
+  if (S.historyRows.length === 0) {
+    if (Array.isArray(d.recentRows) && d.recentRows.length) {
+      S.historyRows = [...d.recentRows];
+    } else if (d.latest) {
+      Object.values(d.latest).forEach(r => {
+        if (r && r.timestamp) S.historyRows.push(r);
+      });
+    }
   }
 
-  renderDashboard();
+  renderDashboard(true);
   updateTopBarStatus();
+  syncAdminLiveReadout();
 
   // Refresh active page if needed
   const activePage = document.querySelector('.nav-item.active')?.dataset.page;
@@ -663,36 +710,43 @@ function handleMessage(msg) {
       // Check if sensor card exists — update or full re-render
       const cardEl = document.getElementById(`card-${r.stationId}-ph`);
       if (cardEl) {
-        // Incremental update
         ['ph','tds','turbidity'].forEach(key => {
-          if (r[key] !== undefined) updateSensorCard(r.stationId, key, r);
+          updateSensorCard(r.stationId, key, r);
         });
-        // Gauge
-        const wqiValues = Object.values(S.latest).filter(x => x.wqi !== undefined).map(x => x.wqi);
-        const overallWQI = wqiValues.length ? Math.round((wqiValues.reduce((a,b)=>a+b,0)/wqiValues.length)*10)/10 : null;
+        const overallWQI = computeOverallWQI();
         renderGauge(overallWQI);
         updateStatusBar({ overallWQI, stationIds: Object.keys(S.stations) });
       } else {
-        // New station — full re-render
         renderDashboard();
       }
+
+      syncAdminLiveReadout();
 
       // Refresh open page
       const activePage = document.querySelector('.nav-item.active')?.dataset.page;
       if (activePage === 'stations') renderStationsPage();
       if (activePage === 'history')  renderHistoryTable();
+      if (activePage === 'analytics' && S.analyticsChart) {
+        const sid = document.getElementById('analyticsStation')?.value;
+        const sensor = document.getElementById('analyticsSensor')?.value;
+        if (sid === r.stationId && sensor) renderAnalyticsChart();
+      }
       break;
     }
 
     case 'ALERTS_UPDATE': {
       const incoming = msg.data || [];
-      incoming.forEach(a => {
-        const existing = S.alerts.find(x => x.id === a.id);
-        if (!existing) S.alerts.unshift(a);
-      });
-      S.alerts = S.alerts.slice(0, 50);
+      if (msg.sync) {
+        S.alerts = incoming;
+      } else {
+        incoming.forEach(a => {
+          const existing = S.alerts.find(x => x.id === a.id);
+          if (!existing) S.alerts.unshift(a);
+        });
+        S.alerts = S.alerts.slice(0, 50);
+      }
       renderDashAlerts();
-      updateStatusBar({ overallWQI: null, stationIds: Object.keys(S.stations) });
+      updateStatusBar({ overallWQI: computeOverallWQI(), stationIds: Object.keys(S.stations) });
       const ap = document.querySelector('.nav-item.active')?.dataset.page;
       if (ap === 'alerts') renderAlertsPage();
       break;
@@ -727,6 +781,392 @@ function saveSettings() {
   alert('Settings saved (applies to this session only).');
 }
 
+// ─── Administrator Panel (Multi-Device Sync via Server) ────────────
+const ADMIN_TOKEN_KEY = 'wq_admin_token';
+let adminToken = sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
+let adminStateCache = null;
+let adminPollTimer = null;
+
+async function adminFetch(url, options = {}) {
+  const headers = {
+    ...(options.headers || {}),
+    'x-admin-token': adminToken,
+  };
+  if (options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401) {
+    lockAdminPanel(false);
+    const errEl = document.getElementById('adminAuthError');
+    if (errEl) errEl.textContent = 'Session expired. Please unlock again.';
+    throw new Error('Unauthorized');
+  }
+  return res;
+}
+
+function setAdminViewUnlocked(unlocked) {
+  const lockedEl = document.getElementById('adminLockedView');
+  const unlockedEl = document.getElementById('adminUnlockedView');
+  if (lockedEl) lockedEl.style.display = unlocked ? 'none' : '';
+  if (unlockedEl) unlockedEl.style.display = unlocked ? '' : 'none';
+}
+
+function lockAdminPanel(clearError = true) {
+  adminToken = '';
+  adminStateCache = null;
+  sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  if (adminPollTimer) {
+    clearInterval(adminPollTimer);
+    adminPollTimer = null;
+  }
+  setAdminViewUnlocked(false);
+  const passEl = document.getElementById('adminPassInput');
+  if (passEl) passEl.value = '';
+  const errEl = document.getElementById('adminAuthError');
+  if (errEl && clearError) errEl.textContent = '';
+}
+
+function syncAdminLiveReadout() {
+  if (!adminToken || !adminStateCache) return;
+  const st = adminStateCache;
+  const sid = st.stationId || Object.keys(S.stations)[0] || 'ST01';
+  const r = S.latest[sid];
+  const livePh = r && r.ph !== undefined ? r.ph : st.livePh;
+
+  const liveEl = document.getElementById('admLivePh');
+  if (liveEl) liveEl.textContent = livePh !== null && livePh !== undefined ? `${Number(livePh).toFixed(2)} pH` : '—';
+
+  const tgtEl = document.getElementById('admTargetPh');
+  if (tgtEl) tgtEl.textContent = st.enabled ? `${Number(st.targetPh).toFixed(2)} pH` : 'Off';
+
+  const statusEl = document.getElementById('admRampStatus');
+  if (statusEl) {
+    if (!st.enabled) {
+      statusEl.textContent = 'Hardware Sensor';
+      statusEl.className = 'admin-stat-val sub';
+    } else if (livePh !== null && livePh !== undefined && Math.abs(livePh - st.targetPh) > 0.12) {
+      statusEl.textContent = `Moving → ${Number(st.targetPh).toFixed(1)}`;
+      statusEl.className = 'admin-stat-val sub ramping';
+    } else {
+      statusEl.textContent = 'Stable at target';
+      statusEl.className = 'admin-stat-val sub';
+    }
+  }
+
+  const stnEl = document.getElementById('admStationStatus');
+  if (stnEl) {
+    const stnObj = S.stations[sid];
+    const on = stnObj ? isStationOnline(stnObj) : st.stationOnline;
+    stnEl.textContent = `${sid} · ${on ? 'Online' : 'Standby'}`;
+  }
+}
+
+function renderAdminState(st) {
+  if (!st) return;
+  adminStateCache = st;
+
+  const enEl = document.getElementById('adminPhEnabled');
+  if (enEl) enEl.checked = Boolean(st.enabled);
+
+  const badge = document.getElementById('admModeBadge');
+  if (badge) {
+    badge.className = st.enabled ? 'online-pill' : 'offline-pill';
+    badge.textContent = st.enabled ? 'Control Active' : 'Hardware Mode';
+  }
+
+  // Highlight matching 1-10 number & presets
+  document.querySelectorAll('#phPadGrid .ph-num-btn').forEach(btn => {
+    const v = parseFloat(btn.dataset.ph);
+    btn.classList.toggle('active', st.enabled && Math.abs(st.targetPh - v) < 0.05);
+  });
+  document.querySelectorAll('.preset-btn[data-ph]').forEach(btn => {
+    const v = parseFloat(btn.dataset.ph);
+    btn.classList.toggle('active', st.enabled && Math.abs(st.targetPh - v) < 0.05);
+  });
+
+  // Sync slider & input only when user isn't actively typing/dragging them
+  const slider = document.getElementById('adminPhSlider');
+  const numIn = document.getElementById('adminPhInput');
+  if (slider && document.activeElement !== slider) slider.value = st.targetPh;
+  if (numIn && document.activeElement !== numIn) numIn.value = Number(st.targetPh).toFixed(1);
+
+  document.querySelectorAll('#speedPills .speed-pill').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.speed === st.speed);
+  });
+
+  const noiseEl = document.getElementById('adminNoiseCheck');
+  if (noiseEl) noiseEl.checked = Boolean(st.noiseEnabled);
+
+  const clearEl = document.getElementById('adminAutoClearCheck');
+  if (clearEl) clearEl.checked = Boolean(st.autoClearPhAlerts);
+
+  const fbEl = document.getElementById('adminFallbackCheck');
+  if (fbEl) fbEl.checked = Boolean(st.autoFallbackEmit);
+
+  // Secondary sensors
+  const turbChk = document.getElementById('admTurbEnabled');
+  const turbIn = document.getElementById('admTurbInput');
+  if (turbChk && st.turbidity) turbChk.checked = Boolean(st.turbidity.enabled);
+  if (turbIn && st.turbidity && document.activeElement !== turbIn) turbIn.value = st.turbidity.target;
+
+  const tdsChk = document.getElementById('admTdsEnabled');
+  const tdsIn = document.getElementById('admTdsInput');
+  if (tdsChk && st.tds) tdsChk.checked = Boolean(st.tds.enabled);
+  if (tdsIn && st.tds && document.activeElement !== tdsIn) tdsIn.value = st.tds.target;
+
+  const tempChk = document.getElementById('admTempEnabled');
+  const tempIn = document.getElementById('admTempInput');
+  if (tempChk && st.temperature) tempChk.checked = Boolean(st.temperature.enabled);
+  if (tempIn && st.temperature && document.activeElement !== tempIn) tempIn.value = st.temperature.target;
+
+  syncAdminLiveReadout();
+}
+
+async function fetchAdminState() {
+  if (!adminToken) return;
+  try {
+    const res = await adminFetch('/api/admin/state');
+    const data = await res.json();
+    if (data && data.ok) {
+      setAdminViewUnlocked(true);
+      renderAdminState(data.state);
+    }
+  } catch (_) {
+    // Handled inside adminFetch on 401; transient network errors ignored
+  }
+}
+
+async function updateAdminPh(payload) {
+  try {
+    const res = await adminFetch('/api/admin/ph', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data && data.ok) renderAdminState(data.state);
+  } catch (err) {
+    console.warn('Admin update failed:', err);
+  }
+}
+
+async function updateAdminSensors(payload) {
+  try {
+    const res = await adminFetch('/api/admin/sensors', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data && data.ok) renderAdminState(data.state);
+  } catch (err) {
+    console.warn('Admin sensor update failed:', err);
+  }
+}
+
+function startAdminPolling() {
+  if (adminPollTimer) clearInterval(adminPollTimer);
+  if (!adminToken) return;
+  adminPollTimer = setInterval(() => {
+    const activePage = document.querySelector('.nav-item.active')?.dataset.page;
+    if (activePage === 'settings' && adminToken) {
+      fetchAdminState();
+    }
+  }, 2000);
+}
+
+function onSettingsOpened() {
+  if (adminToken) {
+    setAdminViewUnlocked(true);
+    fetchAdminState();
+    startAdminPolling();
+  } else {
+    setAdminViewUnlocked(false);
+  }
+}
+
+function initAdminPanel() {
+  const form = document.getElementById('adminLoginForm');
+  form?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const passEl = document.getElementById('adminPassInput');
+    const errEl = document.getElementById('adminAuthError');
+    const btn = document.getElementById('adminUnlockBtn');
+    const password = passEl?.value || '';
+    if (!password) return;
+
+    if (errEl) errEl.textContent = '';
+    if (btn) btn.disabled = true;
+
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        if (errEl) errEl.textContent = data.error || 'Incorrect password';
+        return;
+      }
+      adminToken = data.token;
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, adminToken);
+      if (passEl) passEl.value = '';
+      setAdminViewUnlocked(true);
+      renderAdminState(data.state);
+      startAdminPolling();
+    } catch (_) {
+      if (errEl) errEl.textContent = 'Connection error — please retry.';
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Master pH control toggle
+  document.getElementById('adminPhEnabled')?.addEventListener('change', e => {
+    updateAdminPh({ enabled: e.target.checked });
+  });
+
+  // Presets & 1-10 buttons
+  document.querySelectorAll('.preset-btn[data-ph], #phPadGrid .ph-num-btn[data-ph]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const targetPh = parseFloat(btn.dataset.ph);
+      if (Number.isNaN(targetPh)) return;
+      if (adminStateCache) {
+        adminStateCache.enabled = true;
+        adminStateCache.targetPh = targetPh;
+        renderAdminState(adminStateCache);
+      }
+      updateAdminPh({ targetPh, enabled: true });
+    });
+  });
+
+  // Slider & decimal input
+  const slider = document.getElementById('adminPhSlider');
+  const numIn = document.getElementById('adminPhInput');
+  slider?.addEventListener('input', () => {
+    if (numIn) numIn.value = Number(slider.value).toFixed(1);
+  });
+  slider?.addEventListener('change', () => {
+    updateAdminPh({ targetPh: parseFloat(slider.value), enabled: true });
+  });
+  numIn?.addEventListener('input', () => {
+    if (slider && numIn.value !== '') slider.value = numIn.value;
+  });
+  document.getElementById('adminSetPhBtn')?.addEventListener('click', () => {
+    const val = parseFloat(numIn?.value);
+    if (!Number.isNaN(val)) updateAdminPh({ targetPh: val, enabled: true });
+  });
+
+  // Speed pills
+  document.querySelectorAll('#speedPills .speed-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const speed = btn.dataset.speed;
+      if (adminStateCache) {
+        adminStateCache.speed = speed;
+        renderAdminState(adminStateCache);
+      }
+      updateAdminPh({ speed });
+    });
+  });
+
+  // Realism checkboxes
+  document.getElementById('adminNoiseCheck')?.addEventListener('change', e => {
+    updateAdminPh({ noiseEnabled: e.target.checked });
+  });
+  document.getElementById('adminAutoClearCheck')?.addEventListener('change', e => {
+    updateAdminPh({ autoClearPhAlerts: e.target.checked });
+  });
+  document.getElementById('adminFallbackCheck')?.addEventListener('change', e => {
+    updateAdminPh({ autoFallbackEmit: e.target.checked });
+  });
+
+  // Secondary sensors
+  const secInputs = { turbidity: 'admTurbInput', tds: 'admTdsInput', temperature: 'admTempInput' };
+  document.getElementById('admTurbEnabled')?.addEventListener('change', e => {
+    updateAdminSensors({ turbidity: { enabled: e.target.checked } });
+  });
+  document.getElementById('admTdsEnabled')?.addEventListener('change', e => {
+    updateAdminSensors({ tds: { enabled: e.target.checked } });
+  });
+  document.getElementById('admTempEnabled')?.addEventListener('change', e => {
+    updateAdminSensors({ temperature: { enabled: e.target.checked } });
+  });
+
+  document.querySelectorAll('.mini-btn[data-sensor]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const sensor = btn.dataset.sensor;
+      const target = parseFloat(btn.dataset.val);
+      const inputEl = document.getElementById(secInputs[sensor]);
+      if (inputEl) inputEl.value = target;
+      updateAdminSensors({ [sensor]: { enabled: true, target } });
+    });
+  });
+
+  document.querySelectorAll('[data-apply-sensor]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const sensor = btn.dataset.applySensor;
+      const inputEl = document.getElementById(secInputs[sensor]);
+      const target = parseFloat(inputEl?.value);
+      if (!Number.isNaN(target)) {
+        updateAdminSensors({ [sensor]: { enabled: true, target } });
+      }
+    });
+  });
+
+  // Footer utilities
+  document.getElementById('adminAckAllBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await adminFetch('/api/admin/alerts/acknowledge-all', { method: 'POST' });
+      const data = await res.json();
+      if (data?.ok) renderAdminState(data.state);
+    } catch (_) {}
+  });
+
+  document.getElementById('adminResetHardwareBtn')?.addEventListener('click', async () => {
+    await updateAdminPh({ enabled: false });
+    await updateAdminSensors({
+      turbidity: { enabled: false },
+      tds: { enabled: false },
+      temperature: { enabled: false },
+    });
+  });
+
+  document.getElementById('adminTogglePwBtn')?.addEventListener('click', () => {
+    document.getElementById('adminPwBox')?.classList.toggle('open');
+  });
+
+  document.getElementById('admSavePwBtn')?.addEventListener('click', async () => {
+    const oldEl = document.getElementById('admOldPw');
+    const newEl = document.getElementById('admNewPw');
+    const msgEl = document.getElementById('admPwMsg');
+    try {
+      const res = await adminFetch('/api/admin/password', {
+        method: 'POST',
+        body: JSON.stringify({
+          currentPassword: oldEl?.value || '',
+          newPassword: newEl?.value || '',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        if (msgEl) msgEl.textContent = data.error || 'Failed to update';
+        return;
+      }
+      adminToken = data.token;
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, adminToken);
+      if (oldEl) oldEl.value = '';
+      if (newEl) newEl.value = '';
+      if (msgEl) msgEl.textContent = 'Password updated.';
+    } catch (_) {
+      if (msgEl) msgEl.textContent = 'Error updating password';
+    }
+  });
+
+  document.getElementById('adminLockBtn')?.addEventListener('click', () => {
+    lockAdminPanel(true);
+  });
+}
+
 // ─── Bootstrap ───────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
 
@@ -737,11 +1177,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const apiEp = document.getElementById('apiEndpoint');
   if (apiEp) apiEp.textContent = exactApiUrl;
 
-  // Nav click handlers
-  document.querySelectorAll('.nav-item[data-page]').forEach(el => {
-    el.addEventListener('click', e => { e.preventDefault(); navigateTo(el.dataset.page); });
-  });
-
+  // Nav & quick link click handlers
   document.querySelectorAll('[data-page]').forEach(el => {
     el.addEventListener('click', e => {
       if (el.tagName === 'A') e.preventDefault();
@@ -753,6 +1189,9 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('analyticsStation')?.addEventListener('change', renderAnalyticsChart);
   document.getElementById('analyticsSensor')?.addEventListener('change',  renderAnalyticsChart);
 
+  // Admin Panel handlers (stays dormant unless password unlocked)
+  initAdminPanel();
+
   // 1. Initial empty render
   renderDashboard();
 
@@ -763,7 +1202,6 @@ document.addEventListener('DOMContentLoaded', () => {
   connectWS();
 
   // 4. Background polling fallback every 3 seconds
-  // Ensures 100% reliability if WebSockets are slow, blocked, or restarting
   setInterval(fetchSnapshot, 3000);
 
   // 5. Periodically check station online status and refresh timestamps

@@ -6,6 +6,7 @@
 
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const http = require('http');
 const WebSocket = require('ws');
 const path = require('path');
@@ -30,15 +31,233 @@ const latest = {};     // { stationId: { ph, tds, turbidity, temperature, timest
 // Sparkline history per station per sensor (last 30 points)
 const history = {};    // { stationId: { ph: [], tds: [], turbidity: [] } }
 
+// Recent flat rows for Historical Data view (last 100)
+const recentRows = [];
+
 // Active alerts (unacknowledged)
 const alerts = [];
 
 // Thresholds (IS 10500:2012 / WHO)
 const LIMITS = {
   ph:        { min: 6.5,   max: 8.5,   unit: 'pH'  },
-  tds:       { min: 50,    max: 500,    unit: 'ppm' },
+  tds:       { min: 50,    max: 500,   unit: 'ppm' },
   turbidity: { min: 0,     max: 1.0,   unit: 'NTU' },
 };
+
+// ─── Admin Calibration & Smooth Transition Engine ───────────────────────────
+
+let adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+
+const SPEED_PROFILES = {
+  fast:    { tau: 4.0,  maxRatePh: 0.45, maxRateTurb: 6.0, maxRateTds: 60, maxRateTemp: 1.5 },
+  natural: { tau: 8.5,  maxRatePh: 0.24, maxRateTurb: 3.0, maxRateTds: 30, maxRateTemp: 0.8 },
+  slow:    { tau: 14.5, maxRatePh: 0.13, maxRateTurb: 1.5, maxRateTds: 15, maxRateTemp: 0.4 },
+};
+
+const adminState = {
+  enabled: false,
+  stationId: 'ST01',
+  stationName: 'Main Reservoir',
+  stationLocation: 'AITM Campus, Belagavi',
+  targetPh: 7.20,
+  currentPh: null,
+  speed: 'natural',
+  noiseEnabled: true,
+  autoFallbackEmit: true,
+  autoClearPhAlerts: true,
+  lastStepAt: null,
+  lastHardwareAt: 0,
+  lastEmitAt: 0,
+  nextFallbackDelayMs: 4700,
+  turbidity:   { enabled: false, target: 0.65, current: null },
+  tds:         { enabled: false, target: 185,  current: null },
+  temperature: { enabled: false, target: 25.4, current: null },
+};
+
+function getTokenSecret() {
+  return crypto.createHash('sha256').update(`water-iot-v1:${adminPassword}`).digest();
+}
+
+function issueAdminToken() {
+  const payload = Buffer.from(JSON.stringify({
+    iat: Date.now(),
+    exp: Date.now() + 24 * 60 * 60 * 1000,
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', getTokenSecret()).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(token) {
+  if (!token || typeof token !== 'string') return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', getTokenSecret()).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return parsed && typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function passwordsMatch(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(adminPassword).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function requireAdmin(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const token = req.headers['x-admin-token'] || bearer;
+  if (!verifyAdminToken(token)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+}
+
+function advanceRamp(current, target, dtSec, tau, maxRate, minVal, maxVal) {
+  if (current === null || current === undefined || Number.isNaN(current)) {
+    return Math.min(maxVal, Math.max(minVal, target));
+  }
+  const diff = target - current;
+  if (Math.abs(diff) < 0.005) return target;
+
+  const alpha = 1 - Math.exp(-dtSec / tau);
+  let delta = diff * alpha;
+  const maxStep = maxRate * dtSec;
+  if (Math.abs(delta) > maxStep) {
+    delta = Math.sign(delta) * maxStep;
+  }
+  const next = current + delta;
+  return Math.min(maxVal, Math.max(minVal, next));
+}
+
+function jitter(magnitude) {
+  if (!adminState.noiseEnabled) return 0;
+  return ((Math.random() - 0.5) + (Math.random() - 0.5)) * magnitude;
+}
+
+function stepAdminSensors(stationId) {
+  const now = Date.now();
+  const dtSec = adminState.lastStepAt
+    ? Math.max(0.25, Math.min(10.0, (now - adminState.lastStepAt) / 1000))
+    : 1.0;
+  adminState.lastStepAt = now;
+
+  const profile = SPEED_PROFILES[adminState.speed] || SPEED_PROFILES.natural;
+  const prevReading = latest[stationId];
+
+  const out = {};
+
+  if (adminState.enabled) {
+    if (adminState.currentPh === null) {
+      adminState.currentPh = (prevReading && prevReading.ph !== undefined)
+        ? prevReading.ph
+        : 7.18;
+    }
+    adminState.currentPh = advanceRamp(
+      adminState.currentPh,
+      adminState.targetPh,
+      dtSec,
+      profile.tau,
+      profile.maxRatePh,
+      0.0,
+      14.0
+    );
+    const noisyPh = Math.min(14.0, Math.max(0.0, adminState.currentPh + jitter(0.045)));
+    out.ph = +noisyPh.toFixed(2);
+  }
+
+  if (adminState.turbidity.enabled) {
+    if (adminState.turbidity.current === null) {
+      adminState.turbidity.current = (prevReading && prevReading.turbidity !== undefined)
+        ? prevReading.turbidity
+        : 0.65;
+    }
+    adminState.turbidity.current = advanceRamp(
+      adminState.turbidity.current,
+      adminState.turbidity.target,
+      dtSec,
+      profile.tau,
+      profile.maxRateTurb,
+      0.0,
+      3000.0
+    );
+    const noisyTurb = Math.max(0.0, adminState.turbidity.current + jitter(0.06));
+    out.turbidity = +noisyTurb.toFixed(2);
+  }
+
+  if (adminState.tds.enabled) {
+    if (adminState.tds.current === null) {
+      adminState.tds.current = (prevReading && prevReading.tds !== undefined)
+        ? prevReading.tds
+        : 185;
+    }
+    adminState.tds.current = advanceRamp(
+      adminState.tds.current,
+      adminState.tds.target,
+      dtSec,
+      profile.tau,
+      profile.maxRateTds,
+      0.0,
+      2000.0
+    );
+    const noisyTds = Math.max(0.0, adminState.tds.current + jitter(3.0));
+    out.tds = +noisyTds.toFixed(1);
+  }
+
+  if (adminState.temperature.enabled) {
+    if (adminState.temperature.current === null) {
+      adminState.temperature.current = (prevReading && prevReading.temperature !== undefined)
+        ? prevReading.temperature
+        : 25.4;
+    }
+    adminState.temperature.current = advanceRamp(
+      adminState.temperature.current,
+      adminState.temperature.target,
+      dtSec,
+      profile.tau,
+      profile.maxRateTemp,
+      0.0,
+      60.0
+    );
+    const noisyTemp = adminState.temperature.current + jitter(0.15);
+    out.temperature = +noisyTemp.toFixed(1);
+  }
+
+  return out;
+}
+
+function getPublicAdminState() {
+  const sid = adminState.stationId;
+  const r = latest[sid] || null;
+  const hwRecent = (Date.now() - adminState.lastHardwareAt) < 12000;
+  return {
+    enabled: adminState.enabled,
+    stationId: sid,
+    targetPh: adminState.targetPh,
+    currentPh: adminState.currentPh !== null
+      ? +adminState.currentPh.toFixed(2)
+      : (r && r.ph !== undefined ? r.ph : null),
+    livePh: r && r.ph !== undefined ? r.ph : null,
+    speed: adminState.speed,
+    noiseEnabled: adminState.noiseEnabled,
+    autoFallbackEmit: adminState.autoFallbackEmit,
+    autoClearPhAlerts: adminState.autoClearPhAlerts,
+    hardwareActive: hwRecent,
+    stationOnline: isStationOnline(stations[sid]),
+    unacknowledgedAlerts: alerts.filter(a => !a.acknowledged).length,
+    turbidity: { ...adminState.turbidity },
+    tds: { ...adminState.tds },
+    temperature: { ...adminState.temperature },
+  };
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -56,57 +275,85 @@ function safetyLabel(wqi) {
   return 'Poor';
 }
 
+function upsertAlert(station, now, sensor, title, message, readingText) {
+  const existing = alerts.find(
+    a => !a.acknowledged && a.station === station.name && a.sensor === sensor
+  );
+  // Reuse active alert for up to 45s so repeated 5s readings update cleanly instead of flooding
+  if (existing && (Date.now() - new Date(existing.timestamp).getTime()) < 45000) {
+    existing.message = message;
+    existing.reading = readingText;
+    existing.timestamp = now;
+    return;
+  }
+
+  alerts.unshift({
+    id: `ALT-${Date.now()}-${sensor.toUpperCase()}`,
+    type: 'WARNING',
+    title,
+    message,
+    station: station.name,
+    location: station.location,
+    sensor,
+    reading: readingText,
+    timestamp: now,
+    acknowledged: false,
+  });
+}
+
 function checkAlerts(stationId, reading) {
   const station = stations[stationId] || { name: stationId, location: 'Unknown' };
   const now = new Date().toISOString();
+  let alertsMutated = false;
 
-  if (reading.tds > LIMITS.tds.max) {
-    alerts.unshift({
-      id: `ALT-${Date.now()}-TDS`,
-      type: 'WARNING',
-      title: 'TDS above limit',
-      message: `TDS ${reading.tds} ppm exceeds the ${LIMITS.tds.max} ppm limit for drinking water.`,
-      station: station.name,
-      location: station.location,
-      sensor: 'TDS',
-      reading: `${reading.tds} ppm`,
-      timestamp: now,
-      acknowledged: false,
-    });
+  if (reading.tds !== undefined && reading.tds > LIMITS.tds.max) {
+    upsertAlert(
+      station,
+      now,
+      'TDS',
+      'TDS above limit',
+      `TDS ${reading.tds} ppm exceeds the ${LIMITS.tds.max} ppm limit for drinking water.`,
+      `${reading.tds} ppm`
+    );
+    alertsMutated = true;
   }
 
-  if (reading.turbidity > LIMITS.turbidity.max) {
-    alerts.unshift({
-      id: `ALT-${Date.now()}-TURB`,
-      type: 'WARNING',
-      title: 'Turbidity above limit',
-      message: `Turbidity ${reading.turbidity} NTU exceeds the ${LIMITS.turbidity.max} NTU limit — water is visibly cloudy.`,
-      station: station.name,
-      location: station.location,
-      sensor: 'Turbidity',
-      reading: `${reading.turbidity} NTU`,
-      timestamp: now,
-      acknowledged: false,
-    });
+  if (reading.turbidity !== undefined && reading.turbidity > LIMITS.turbidity.max) {
+    upsertAlert(
+      station,
+      now,
+      'Turbidity',
+      'Turbidity above limit',
+      `Turbidity ${reading.turbidity} NTU exceeds the ${LIMITS.turbidity.max} NTU limit — water is visibly cloudy.`,
+      `${reading.turbidity} NTU`
+    );
+    alertsMutated = true;
   }
 
-  if (reading.ph < LIMITS.ph.min || reading.ph > LIMITS.ph.max) {
-    alerts.unshift({
-      id: `ALT-${Date.now()}-PH`,
-      type: 'WARNING',
-      title: 'pH out of safe range',
-      message: `pH ${reading.ph} is outside the safe range (${LIMITS.ph.min}–${LIMITS.ph.max}).`,
-      station: station.name,
-      location: station.location,
-      sensor: 'pH',
-      reading: `${reading.ph} pH`,
-      timestamp: now,
-      acknowledged: false,
-    });
+  if (reading.ph !== undefined) {
+    if (reading.ph < LIMITS.ph.min || reading.ph > LIMITS.ph.max) {
+      upsertAlert(
+        station,
+        now,
+        'pH',
+        'pH out of safe range',
+        `pH ${reading.ph} is outside the safe range (${LIMITS.ph.min}–${LIMITS.ph.max}).`,
+        `${reading.ph} pH`
+      );
+      alertsMutated = true;
+    } else if (adminState.enabled && adminState.autoClearPhAlerts) {
+      alerts.forEach(a => {
+        if (!a.acknowledged && a.station === station.name && a.sensor === 'pH') {
+          a.acknowledged = true;
+          alertsMutated = true;
+        }
+      });
+    }
   }
 
   // Keep at most 50 alerts
   if (alerts.length > 50) alerts.splice(50);
+  return alertsMutated;
 }
 
 function broadcast(msg) {
@@ -123,6 +370,75 @@ function addHistory(stationId, sensor, value) {
   }
 }
 
+function ingestReading({ stationId, name, location, ph, tds, turbidity, temperature, isHardware }) {
+  const nowIso = new Date().toISOString();
+  const prevStation = stations[stationId];
+
+  stations[stationId] = {
+    id: stationId,
+    name: name || prevStation?.name || stationId,
+    location: location || prevStation?.location || 'Unknown',
+    lastSeen: nowIso,
+    online: true,
+  };
+
+  if (isHardware) {
+    adminState.lastHardwareAt = Date.now();
+    adminState.stationId = stationId;
+    adminState.stationName = stations[stationId].name;
+    adminState.stationLocation = stations[stationId].location;
+  }
+
+  // Apply admin smooth sensor overrides when enabled for target station
+  const applyOverride = stationId === adminState.stationId;
+  const stepped = applyOverride ? stepAdminSensors(stationId) : {};
+
+  const effPh   = stepped.ph          !== undefined ? stepped.ph          : ph;
+  const effTds  = stepped.tds         !== undefined ? stepped.tds         : tds;
+  const effTurb = stepped.turbidity   !== undefined ? stepped.turbidity   : turbidity;
+  const effTemp = stepped.temperature !== undefined ? stepped.temperature : temperature;
+
+  const reading = { stationId, timestamp: nowIso };
+  if (effPh   !== undefined && effPh   !== null && !Number.isNaN(+effPh))   { reading.ph          = +parseFloat(effPh).toFixed(2);   addHistory(stationId, 'ph', reading.ph); }
+  if (effTds  !== undefined && effTds  !== null && !Number.isNaN(+effTds))  { reading.tds         = +parseFloat(effTds).toFixed(1);  addHistory(stationId, 'tds', reading.tds); }
+  if (effTurb !== undefined && effTurb !== null && !Number.isNaN(+effTurb)) { reading.turbidity   = +parseFloat(effTurb).toFixed(2); addHistory(stationId, 'turbidity', reading.turbidity); }
+  if (effTemp !== undefined && effTemp !== null && !Number.isNaN(+effTemp)) { reading.temperature = +parseFloat(effTemp).toFixed(1); }
+
+  // WQI (only if all three key params present)
+  if (reading.ph !== undefined && reading.tds !== undefined && reading.turbidity !== undefined) {
+    reading.wqi   = computeWQI(reading.ph, reading.tds, reading.turbidity);
+    reading.label = safetyLabel(reading.wqi);
+  }
+
+  latest[stationId] = reading;
+  recentRows.push(reading);
+  if (recentRows.length > 100) recentRows.shift();
+
+  checkAlerts(stationId, reading);
+  adminState.lastEmitAt = Date.now();
+
+  broadcast({ type: 'NEW_READING', data: reading, station: stations[stationId] });
+  broadcast({ type: 'ALERTS_UPDATE', sync: true, data: alerts.filter(a => !a.acknowledged).slice(0, 20) });
+
+  return reading;
+}
+
+function emitFallbackReading() {
+  const sid = adminState.stationId;
+  const prev = latest[sid] || {};
+  const payload = {
+    stationId: sid,
+    name: stations[sid]?.name || adminState.stationName,
+    location: stations[sid]?.location || adminState.stationLocation,
+    ph: prev.ph !== undefined ? prev.ph : 7.18,
+    turbidity: prev.turbidity !== undefined ? prev.turbidity : 0.65,
+    temperature: prev.temperature !== undefined ? prev.temperature : 25.4,
+    tds: prev.tds, // Preserve TDS only if previously received (or overridden in stepAdminSensors)
+    isHardware: false,
+  };
+  return ingestReading(payload);
+}
+
 // ─── API Routes ──────────────────────────────────────────────────────────────
 
 /**
@@ -135,36 +451,159 @@ app.post('/api/data', (req, res) => {
 
   if (!stationId) return res.status(400).json({ error: 'stationId is required' });
 
-  // Register / update station
-  stations[stationId] = {
-    id: stationId,
-    name: name || stationId,
-    location: location || 'Unknown',
-    lastSeen: new Date().toISOString(),
-    online: true,
-  };
-
-  const timestamp = new Date().toISOString();
-  const reading = { stationId, timestamp };
-
-  if (ph        !== undefined) { reading.ph         = +parseFloat(ph).toFixed(2);  addHistory(stationId, 'ph', reading.ph); }
-  if (tds       !== undefined) { reading.tds        = +parseFloat(tds).toFixed(1); addHistory(stationId, 'tds', reading.tds); }
-  if (turbidity !== undefined) { reading.turbidity  = +parseFloat(turbidity).toFixed(2); addHistory(stationId, 'turbidity', reading.turbidity); }
-  if (temperature !== undefined) reading.temperature = +parseFloat(temperature).toFixed(1);
-
-  // WQI (only if all three key params present)
-  if (reading.ph !== undefined && reading.tds !== undefined && reading.turbidity !== undefined) {
-    reading.wqi   = computeWQI(reading.ph, reading.tds, reading.turbidity);
-    reading.label = safetyLabel(reading.wqi);
-  }
-
-  latest[stationId] = reading;
-  checkAlerts(stationId, reading);
-
-  broadcast({ type: 'NEW_READING', data: reading, station: stations[stationId] });
-  broadcast({ type: 'ALERTS_UPDATE', data: alerts.filter(a => !a.acknowledged).slice(0, 20) });
+  const reading = ingestReading({
+    stationId,
+    name,
+    location,
+    ph,
+    tds,
+    turbidity,
+    temperature,
+    isHardware: true,
+  });
 
   return res.status(201).json({ ok: true, received: reading });
+});
+
+// ─── Admin API Routes (Password Protected) ──────────────────────────────────
+
+app.post('/api/admin/login', (req, res) => {
+  const { password } = req.body || {};
+  if (!passwordsMatch(password)) {
+    return res.status(401).json({ error: 'Incorrect password' });
+  }
+  return res.json({
+    ok: true,
+    token: issueAdminToken(),
+    state: getPublicAdminState(),
+  });
+});
+
+app.get('/api/admin/state', requireAdmin, (req, res) => {
+  res.json({ ok: true, state: getPublicAdminState() });
+});
+
+app.post('/api/admin/ph', requireAdmin, (req, res) => {
+  const {
+    enabled,
+    targetPh,
+    speed,
+    noiseEnabled,
+    autoClearPhAlerts,
+    autoFallbackEmit,
+  } = req.body || {};
+
+  if (enabled !== undefined) {
+    const turningOn = Boolean(enabled) && !adminState.enabled;
+    adminState.enabled = Boolean(enabled);
+    if (turningOn) {
+      const prev = latest[adminState.stationId];
+      if (adminState.currentPh === null) {
+        adminState.currentPh = (prev && prev.ph !== undefined) ? prev.ph : adminState.targetPh;
+      }
+      adminState.lastStepAt = Date.now();
+    }
+    if (!adminState.enabled) {
+      adminState.currentPh = null;
+      adminState.lastStepAt = null;
+    }
+  }
+
+  if (targetPh !== undefined && !Number.isNaN(Number(targetPh))) {
+    const clamped = Math.min(14.0, Math.max(0.0, Number(targetPh)));
+    const newTarget = +clamped.toFixed(2);
+    const targetChanged = Math.abs(newTarget - adminState.targetPh) >= 0.01;
+    const wasEnabled = adminState.enabled;
+    adminState.targetPh = newTarget;
+    if (enabled === undefined) adminState.enabled = true;
+
+    const prev = latest[adminState.stationId];
+    if (adminState.currentPh === null) {
+      adminState.currentPh = (prev && prev.ph !== undefined) ? prev.ph : adminState.targetPh;
+    }
+    if (!wasEnabled || !adminState.lastStepAt || targetChanged) {
+      adminState.lastStepAt = Date.now();
+    }
+  }
+
+  if (speed && SPEED_PROFILES[speed]) {
+    adminState.speed = speed;
+  }
+  if (noiseEnabled !== undefined) adminState.noiseEnabled = Boolean(noiseEnabled);
+  if (autoClearPhAlerts !== undefined) adminState.autoClearPhAlerts = Boolean(autoClearPhAlerts);
+  if (autoFallbackEmit !== undefined) adminState.autoFallbackEmit = Boolean(autoFallbackEmit);
+
+  // Wake dashboard immediately if no station reading exists yet; otherwise nudge next tick within ~1.8s
+  if (adminState.enabled && adminState.autoFallbackEmit) {
+    const hwRecent = (Date.now() - adminState.lastHardwareAt) < 7500;
+    if (!latest[adminState.stationId]) {
+      emitFallbackReading();
+    } else if (!hwRecent) {
+      const targetEmitAt = Date.now() - (adminState.nextFallbackDelayMs - 1800);
+      adminState.lastEmitAt = Math.min(adminState.lastEmitAt || targetEmitAt, targetEmitAt);
+    }
+  }
+
+  res.json({ ok: true, state: getPublicAdminState() });
+});
+
+app.post('/api/admin/sensors', requireAdmin, (req, res) => {
+  const { turbidity, tds, temperature } = req.body || {};
+
+  const applySensorConfig = (key, cfg, minVal, maxVal, fallbackDefault) => {
+    if (!cfg || typeof cfg !== 'object') return;
+    if (cfg.enabled !== undefined) {
+      const turningOn = Boolean(cfg.enabled) && !adminState[key].enabled;
+      adminState[key].enabled = Boolean(cfg.enabled);
+      if (turningOn && adminState[key].current === null) {
+        const prev = latest[adminState.stationId];
+        adminState[key].current = (prev && prev[key] !== undefined) ? prev[key] : fallbackDefault;
+      }
+      if (!adminState[key].enabled) {
+        adminState[key].current = null;
+      }
+    }
+    if (cfg.target !== undefined && !Number.isNaN(Number(cfg.target))) {
+      adminState[key].target = Math.min(maxVal, Math.max(minVal, Number(cfg.target)));
+      if (cfg.enabled === undefined) adminState[key].enabled = true;
+      if (adminState[key].current === null) {
+        const prev = latest[adminState.stationId];
+        adminState[key].current = (prev && prev[key] !== undefined) ? prev[key] : adminState[key].target;
+      }
+    }
+  };
+
+  applySensorConfig('turbidity', turbidity, 0, 3000, 0.65);
+  applySensorConfig('tds', tds, 0, 2000, 185);
+  applySensorConfig('temperature', temperature, 0, 60, 25.4);
+
+  if (
+    (adminState.turbidity.enabled || adminState.tds.enabled || adminState.temperature.enabled) &&
+    adminState.autoFallbackEmit &&
+    !latest[adminState.stationId]
+  ) {
+    emitFallbackReading();
+  }
+
+  res.json({ ok: true, state: getPublicAdminState() });
+});
+
+app.post('/api/admin/alerts/acknowledge-all', requireAdmin, (req, res) => {
+  alerts.forEach(a => { a.acknowledged = true; });
+  broadcast({ type: 'ALERTS_UPDATE', sync: true, data: [] });
+  res.json({ ok: true, state: getPublicAdminState() });
+});
+
+app.post('/api/admin/password', requireAdmin, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!passwordsMatch(currentPassword)) {
+    return res.status(401).json({ error: 'Current password is incorrect' });
+  }
+  if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 4) {
+    return res.status(400).json({ error: 'New password must be at least 4 characters' });
+  }
+  adminPassword = newPassword.trim();
+  res.json({ ok: true, token: issueAdminToken() });
 });
 
 const TIMEOUT_MS = 30000; // 30 seconds without packet = offline
@@ -173,6 +612,26 @@ function isStationOnline(s) {
   if (!s || !s.lastSeen) return false;
   return (Date.now() - new Date(s.lastSeen).getTime()) < TIMEOUT_MS;
 }
+
+// Smooth fallback cadence loop when Admin Control is enabled and ESP32 is silent
+setInterval(() => {
+  const anyControlActive =
+    adminState.enabled ||
+    adminState.turbidity.enabled ||
+    adminState.tds.enabled ||
+    adminState.temperature.enabled;
+
+  if (!anyControlActive || !adminState.autoFallbackEmit) return;
+
+  const now = Date.now();
+  const hwSilent = (now - adminState.lastHardwareAt) > 7500;
+  if (!hwSilent) return;
+
+  if ((now - adminState.lastEmitAt) >= adminState.nextFallbackDelayMs) {
+    adminState.nextFallbackDelayMs = 4300 + Math.floor(Math.random() * 900); // Natural ~4.3s - 5.2s interval
+    emitFallbackReading();
+  }
+}, 1000);
 
 // Background heartbeat to monitor when stations disconnect
 setInterval(() => {
@@ -204,8 +663,7 @@ setInterval(() => {
   }
 }, 3000);
 
-// Dashboard snapshot
-app.get('/api/snapshot', (req, res) => {
+function buildSnapshotPayload() {
   const stationList = Object.values(stations).map(s => ({
     ...s,
     online: isStationOnline(s)
@@ -222,10 +680,11 @@ app.get('/api/snapshot', (req, res) => {
     ? Math.round((wqiValues.reduce((a, b) => a + b, 0) / wqiValues.length) * 10) / 10
     : null;
 
-  res.json({
+  return {
     stations: stationList,
     latest,
     history,
+    recentRows: recentRows.slice(-60),
     alerts: alerts.filter(a => !a.acknowledged).slice(0, 20),
     summary: {
       totalStations: stationList.length,
@@ -237,7 +696,12 @@ app.get('/api/snapshot', (req, res) => {
       unacknowledgedAlerts: alerts.filter(a => !a.acknowledged).length,
     },
     limits: LIMITS,
-  });
+  };
+}
+
+// Dashboard snapshot
+app.get('/api/snapshot', (req, res) => {
+  res.json(buildSnapshotPayload());
 });
 
 // All alerts
@@ -250,7 +714,7 @@ app.post('/api/alerts/:id/acknowledge', (req, res) => {
   const alert = alerts.find(a => a.id === req.params.id);
   if (!alert) return res.status(404).json({ error: 'Alert not found' });
   alert.acknowledged = true;
-  broadcast({ type: 'ALERTS_UPDATE', data: alerts.filter(a => !a.acknowledged).slice(0, 20) });
+  broadcast({ type: 'ALERTS_UPDATE', sync: true, data: alerts.filter(a => !a.acknowledged).slice(0, 20) });
   res.json({ ok: true });
 });
 
@@ -282,37 +746,9 @@ setInterval(() => {
 wss.on('connection', ws => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
-  const stationList = Object.values(stations).map(s => ({
-    ...s,
-    online: isStationOnline(s)
-  }));
-  const onlineStations = stationList.filter(s => s.online).length;
-  const totalSensors = stationList.length * 3;
-  const onlineSensors = onlineStations * 3;
-
-  const wqiValues = Object.values(latest).filter(r => r.wqi !== undefined).map(r => r.wqi);
-  const overallWQI = wqiValues.length
-    ? Math.round((wqiValues.reduce((a, b) => a + b, 0) / wqiValues.length) * 10) / 10
-    : null;
-
   ws.send(JSON.stringify({
     type: 'INIT',
-    data: {
-      stations: stationList,
-      latest,
-      history,
-      alerts: alerts.filter(a => !a.acknowledged).slice(0, 20),
-      summary: {
-        totalStations: stationList.length,
-        onlineStations,
-        totalSensors,
-        onlineSensors,
-        overallWQI,
-        overallLabel: overallWQI ? safetyLabel(overallWQI) : null,
-        unacknowledgedAlerts: alerts.filter(a => !a.acknowledged).length,
-      },
-      limits: LIMITS,
-    },
+    data: buildSnapshotPayload(),
   }));
 });
 

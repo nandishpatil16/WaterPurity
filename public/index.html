@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Water Community IoT Network</title>
-  <link rel="stylesheet" href="style.css?v=2.3" />
+  <link rel="stylesheet" href="style.css?v=2.4" />
   <!-- Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.2/dist/chart.umd.min.js"></script>
 </head>
@@ -267,11 +267,197 @@
           <p class="endpoint-desc">All alerts (including acknowledged).</p>
         </div>
       </div>
+
+      <!-- ── Administrator Panel Card ── -->
+      <div class="card settings-card admin-card" id="adminAccessCard">
+        <div class="settings-title">Administrator Access</div>
+
+        <!-- Locked State -->
+        <div id="adminLockedView" class="admin-lock-box">
+          <p class="admin-lock-desc">Enter administrator password to access system calibration and device control.</p>
+          <form id="adminLoginForm" class="admin-lock-form" autocomplete="off">
+            <input type="password" id="adminPassInput" class="admin-pass-input" placeholder="Administrator password" autocomplete="current-password" required />
+            <button type="submit" class="btn-primary" id="adminUnlockBtn">Unlock</button>
+          </form>
+          <div id="adminAuthError" class="admin-error"></div>
+        </div>
+
+        <!-- Unlocked Admin Control Panel -->
+        <div id="adminUnlockedView" style="display:none">
+          <div class="admin-header-bar">
+            <div class="admin-header-left">
+              <span class="admin-header-title">Remote Sensor Control</span>
+              <span class="online-pill" id="admModeBadge">Ready</span>
+            </div>
+            <label class="switch-label">
+              <span>pH Control Active</span>
+              <input type="checkbox" id="adminPhEnabled" class="switch-input" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="admin-live-strip">
+            <div class="admin-stat">
+              <span class="admin-stat-label">Dashboard Live pH</span>
+              <span class="admin-stat-val" id="admLivePh">—</span>
+            </div>
+            <div class="admin-stat">
+              <span class="admin-stat-label">Selected Target</span>
+              <span class="admin-stat-val" id="admTargetPh">—</span>
+            </div>
+            <div class="admin-stat">
+              <span class="admin-stat-label">Status</span>
+              <span class="admin-stat-val sub" id="admRampStatus">Hardware Sensor</span>
+            </div>
+            <div class="admin-stat">
+              <span class="admin-stat-label">Station</span>
+              <span class="admin-stat-val sub" id="admStationStatus">—</span>
+            </div>
+          </div>
+
+          <div class="admin-section-label">Quick Water Presets</div>
+          <div class="admin-presets">
+            <button type="button" class="preset-btn" data-ph="7.2">
+              <span class="preset-btn-title">Normal Water</span>
+              <span class="preset-btn-sub">Tap water (~7.2 pH)</span>
+            </button>
+            <button type="button" class="preset-btn" data-ph="2.5">
+              <span class="preset-btn-title">Lemon Water</span>
+              <span class="preset-btn-sub">Citric acid (~2.5 pH)</span>
+            </button>
+            <button type="button" class="preset-btn" data-ph="3.2">
+              <span class="preset-btn-title">Mild Acid / Vinegar</span>
+              <span class="preset-btn-sub">Acidic (~3.2 pH)</span>
+            </button>
+            <button type="button" class="preset-btn" data-ph="9.0">
+              <span class="preset-btn-title">Soap / Alkaline</span>
+              <span class="preset-btn-sub">Alkaline (~9.0 pH)</span>
+            </button>
+          </div>
+
+          <div class="admin-section-label">pH Number Control (1 – 10)</div>
+          <div class="ph-pad-grid" id="phPadGrid">
+            <button type="button" class="ph-num-btn" data-ph="1" style="--ph-color:#ef4444">1</button>
+            <button type="button" class="ph-num-btn" data-ph="2" style="--ph-color:#f97316">2</button>
+            <button type="button" class="ph-num-btn" data-ph="3" style="--ph-color:#f59e0b">3</button>
+            <button type="button" class="ph-num-btn" data-ph="4" style="--ph-color:#eab308">4</button>
+            <button type="button" class="ph-num-btn" data-ph="5" style="--ph-color:#84cc16">5</button>
+            <button type="button" class="ph-num-btn" data-ph="6" style="--ph-color:#22c55e">6</button>
+            <button type="button" class="ph-num-btn" data-ph="7" style="--ph-color:#10b981">7</button>
+            <button type="button" class="ph-num-btn" data-ph="8" style="--ph-color:#14b8a6">8</button>
+            <button type="button" class="ph-num-btn" data-ph="9" style="--ph-color:#3b82f6">9</button>
+            <button type="button" class="ph-num-btn" data-ph="10" style="--ph-color:#6366f1">10</button>
+          </div>
+
+          <div class="admin-slider-row">
+            <input type="range" id="adminPhSlider" min="0" max="14" step="0.1" value="7.2" class="admin-range" />
+            <input type="number" id="adminPhInput" min="0" max="14" step="0.1" value="7.2" class="admin-num-input" />
+            <button type="button" class="btn-primary" style="margin-top:0;padding:7px 14px" id="adminSetPhBtn">Set pH</button>
+          </div>
+
+          <div class="admin-section-label">Transition Speed (Gradual Change)</div>
+          <div class="speed-pills" id="speedPills">
+            <button type="button" class="speed-pill" data-speed="fast">Fast (~12s)</button>
+            <button type="button" class="speed-pill active" data-speed="natural">Natural (~25s)</button>
+            <button type="button" class="speed-pill" data-speed="slow">Slow (~45s)</button>
+          </div>
+
+          <div class="admin-checks">
+            <label class="admin-check">
+              <input type="checkbox" id="adminNoiseCheck" checked />
+              <span>Natural sensor jitter (±0.04 pH)</span>
+            </label>
+            <label class="admin-check">
+              <input type="checkbox" id="adminAutoClearCheck" checked />
+              <span>Clear pH warning when back in 6.5–8.5</span>
+            </label>
+            <label class="admin-check">
+              <input type="checkbox" id="adminFallbackCheck" checked />
+              <span>Keep station live if ESP32 pauses</span>
+            </label>
+          </div>
+
+          <details class="admin-secondary-details">
+            <summary>Optional Controls (Turbidity, TDS &amp; Temperature)</summary>
+            <div class="admin-sec-grid">
+              <div class="admin-sec-box">
+                <div class="admin-sec-head">
+                  <span>Turbidity (NTU)</span>
+                  <label class="switch-label">
+                    <input type="checkbox" id="admTurbEnabled" class="switch-input" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="admin-mini-presets">
+                  <button type="button" class="mini-btn" data-sensor="turbidity" data-val="0.55">Clear (0.55)</button>
+                  <button type="button" class="mini-btn" data-sensor="turbidity" data-val="2.4">Cloudy (2.4)</button>
+                  <button type="button" class="mini-btn" data-sensor="turbidity" data-val="12.5">Dirty (12.5)</button>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <input type="number" id="admTurbInput" class="admin-num-input" step="0.1" value="0.65" />
+                  <button type="button" class="btn-secondary" data-apply-sensor="turbidity">Apply</button>
+                </div>
+              </div>
+
+              <div class="admin-sec-box">
+                <div class="admin-sec-head">
+                  <span>TDS (ppm · enables WQI)</span>
+                  <label class="switch-label">
+                    <input type="checkbox" id="admTdsEnabled" class="switch-input" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="admin-mini-presets">
+                  <button type="button" class="mini-btn" data-sensor="tds" data-val="95">RO (95)</button>
+                  <button type="button" class="mini-btn" data-sensor="tds" data-val="185">Tap (185)</button>
+                  <button type="button" class="mini-btn" data-sensor="tds" data-val="620">Hard (620)</button>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <input type="number" id="admTdsInput" class="admin-num-input" step="5" value="185" />
+                  <button type="button" class="btn-secondary" data-apply-sensor="tds">Apply</button>
+                </div>
+              </div>
+
+              <div class="admin-sec-box">
+                <div class="admin-sec-head">
+                  <span>Temperature (°C)</span>
+                  <label class="switch-label">
+                    <input type="checkbox" id="admTempEnabled" class="switch-input" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="admin-mini-presets">
+                  <button type="button" class="mini-btn" data-sensor="temperature" data-val="24.5">Cool (24.5)</button>
+                  <button type="button" class="mini-btn" data-sensor="temperature" data-val="26.2">Room (26.2)</button>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center">
+                  <input type="number" id="admTempInput" class="admin-num-input" step="0.1" value="25.4" />
+                  <button type="button" class="btn-secondary" data-apply-sensor="temperature">Apply</button>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <div class="admin-footer-actions">
+            <button type="button" class="btn-secondary" id="adminAckAllBtn">Acknowledge All Alerts</button>
+            <button type="button" class="btn-secondary" id="adminResetHardwareBtn">Return to Hardware Sensor</button>
+            <button type="button" class="btn-secondary" id="adminTogglePwBtn">Change Password</button>
+            <button type="button" class="btn-danger-outline" id="adminLockBtn">Lock Panel</button>
+          </div>
+
+          <div id="adminPwBox" class="admin-pw-box">
+            <input type="password" id="admOldPw" class="admin-pass-input" placeholder="Current password" style="max-width:170px" />
+            <input type="password" id="admNewPw" class="admin-pass-input" placeholder="New password (4+ chars)" style="max-width:190px" />
+            <button type="button" class="btn-primary" style="margin-top:0;padding:8px 14px" id="admSavePwBtn">Update Password</button>
+            <span id="admPwMsg" style="font-size:12px;color:var(--gray-600)"></span>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
 </main>
 
-<script src="app.js?v=2.3"></script>
+<script src="app.js?v=2.4"></script>
 </body>
 </html>
