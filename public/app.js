@@ -11,8 +11,8 @@ const S = {
   alerts: [],
   limits: {
     ph:        { min: 6.5, max: 8.5 },
-    tds:       { min: 50,  max: 500 },
-    turbidity: { min: 0,   max: 1.0 },
+    tds:       { min: 0,   max: 200 },
+    turbidity: { min: 0,   max: 0.40 },
   },
   sparkCharts: {},   // { stationId_sensor : Chart instance }
   analyticsChart: null,
@@ -83,44 +83,66 @@ function getWaterCondition(key, val, limits) {
   }
   const v = Number(val);
   if (key === 'turbidity') {
-    if (v <= limits.turbidity.max) return { prefix: 'Water Condition', text: 'Clean',  tone: 'good' };
-    if (v <= 5.0)                  return { prefix: 'Water Condition', text: 'Cloudy', tone: 'warn' };
-    return { prefix: 'Water Condition', text: 'Dirty', tone: 'danger' };
+    if (v <= limits.turbidity.max) return { prefix: 'Water Condition', text: 'Clean · Drinkable',      tone: 'good' };
+    if (v <= 5.0)                  return { prefix: 'Water Condition', text: 'Cloudy · Not Drinkable', tone: 'warn' };
+    return { prefix: 'Water Condition', text: 'Dirty · Not Drinkable', tone: 'danger' };
   }
   if (key === 'tds') {
-    if (v < 150)             return { prefix: 'TDS Level', text: 'Low TDS',      tone: 'info' };
-    if (v <= limits.tds.max) return { prefix: 'TDS Level', text: 'Moderate TDS', tone: 'good' };
-    return { prefix: 'TDS Level', text: 'High TDS', tone: 'danger' };
+    if (v < 150 && v <= limits.tds.max) return { prefix: 'TDS Level', text: 'Low TDS · Drinkable',      tone: 'info' };
+    if (v <= limits.tds.max)            return { prefix: 'TDS Level', text: 'Moderate TDS · Drinkable', tone: 'good' };
+    return { prefix: 'TDS Level', text: 'High TDS · Not Drinkable', tone: 'danger' };
   }
   if (key === 'ph') {
-    if (v < limits.ph.min) return { prefix: 'pH Level', text: 'Acidic',            tone: v < 4.5 ? 'danger' : 'warn' };
-    if (v > limits.ph.max) return { prefix: 'pH Level', text: 'Alkaline',          tone: v > 10.5 ? 'danger' : 'warn' };
-    if (v <= 7.6)          return { prefix: 'pH Level', text: 'Neutral',           tone: 'good' };
-    return { prefix: 'pH Level', text: 'Slightly Alkaline', tone: 'good' };
+    if (v < limits.ph.min) return { prefix: 'pH Level', text: 'Acidic · Not Drinkable',            tone: v < 4.5 ? 'danger' : 'warn' };
+    if (v > limits.ph.max) return { prefix: 'pH Level', text: 'Alkaline · Not Drinkable',          tone: v > 10.5 ? 'danger' : 'warn' };
+    if (v <= 7.6)          return { prefix: 'pH Level', text: 'Neutral · Drinkable',               tone: 'good' };
+    return { prefix: 'pH Level', text: 'Slightly Alkaline · Drinkable', tone: 'good' };
   }
   return { prefix: 'Condition', text: '—', tone: 'muted' };
 }
 
+function getOverallWaterStatus() {
+  const readings = Object.values(S.latest).filter(Boolean);
+  if (!readings.length) return { hasData: false, drinkable: true, issues: [] };
+
+  const issues = [];
+  readings.forEach(r => {
+    if (r.turbidity !== undefined && r.turbidity > S.limits.turbidity.max) {
+      const cond = r.turbidity > 5.0 ? 'Dirty' : 'Cloudy';
+      issues.push(`${cond} turbidity (${Number(r.turbidity).toFixed(2)} NTU)`);
+    }
+    if (r.tds !== undefined && r.tds > S.limits.tds.max) {
+      issues.push(`High TDS (${Math.round(r.tds)} ppm)`);
+    }
+    if (r.ph !== undefined && (r.ph < S.limits.ph.min || r.ph > S.limits.ph.max)) {
+      const cond = r.ph < S.limits.ph.min ? 'Acidic' : 'Alkaline';
+      issues.push(`${cond} pH (${Number(r.ph).toFixed(2)})`);
+    }
+  });
+
+  return { hasData: true, drinkable: issues.length === 0, issues };
+}
+
 function phLabel(ph) {
   if (ph === null || ph === undefined) return '—';
-  if (ph < S.limits.ph.min) return `Below safe drinking limit (${S.limits.ph.min}–${S.limits.ph.max} pH)`;
-  if (ph > S.limits.ph.max) return `Above safe drinking limit (${S.limits.ph.min}–${S.limits.ph.max} pH)`;
-  if (ph <= 7.6) return 'Balanced pH — ideal for drinking water';
-  return 'Mildly alkaline — within the safe range';
+  if (ph < S.limits.ph.min) return `Not drinkable — below safe limit (${S.limits.ph.min}–${S.limits.ph.max} pH)`;
+  if (ph > S.limits.ph.max) return `Not drinkable — above safe limit (${S.limits.ph.min}–${S.limits.ph.max} pH)`;
+  if (ph <= 7.6) return 'Drinkable — balanced pH for drinking water';
+  return 'Drinkable — mildly alkaline within safe range';
 }
 
 function tdsLabel(tds, limits) {
   if (tds === null || tds === undefined) return '—';
-  if (tds > limits.tds.max) return `High dissolved solids — exceeds ${limits.tds.max} ppm BIS limit`;
-  if (tds < 150) return 'Soft / RO water — low dissolved minerals';
-  return `Balanced minerals — within ${limits.tds.max} ppm BIS limit`;
+  if (tds > limits.tds.max) return `Not drinkable — exceeds ${limits.tds.max} ppm limit`;
+  if (tds < 150) return `Drinkable — low dissolved solids (<= ${limits.tds.max} ppm)`;
+  return `Drinkable — moderate dissolved solids (<= ${limits.tds.max} ppm)`;
 }
 
 function turbLabel(turb, limits) {
   if (turb === null || turb === undefined) return '—';
-  if (turb > 5.0) return 'Dirty — heavy turbidity (> 5.0 NTU), filtration needed';
-  if (turb > limits.turbidity.max) return `Cloudy — exceeds WHO ${limits.turbidity.max} NTU target`;
-  return `Clean — within WHO ${limits.turbidity.max} NTU drinking target`;
+  if (turb > 5.0) return 'Not drinkable — water is dirty (> 5.0 NTU)';
+  if (turb > limits.turbidity.max) return `Not drinkable — cloudy (above ${limits.turbidity.max.toFixed(2)} NTU)`;
+  return `Drinkable — clean water (<= ${limits.turbidity.max.toFixed(2)} NTU)`;
 }
 
 // ─── Gauge drawing ───────────────────────────────────────────────
@@ -208,9 +230,9 @@ function computeOverallWQI() {
 
 function getSensorMeta() {
   return [
-    { key: 'ph',        label: 'pH Level',               dot: 'dot-blue',   unit: 'pH',  limitTxt: `Safe ${S.limits.ph.min}–${S.limits.ph.max} pH`,      descFn: ph => phLabel(ph) },
-    { key: 'tds',       label: 'Total Dissolved Solids', dot: 'dot-orange', unit: 'ppm', limitTxt: `Safe ${S.limits.tds.min}–${S.limits.tds.max} ppm`,    descFn: tds => tdsLabel(tds, S.limits) },
-    { key: 'turbidity', label: 'Turbidity',              dot: 'dot-teal',   unit: 'NTU', limitTxt: `Safe 0–${S.limits.turbidity.max} NTU`,                descFn: t => turbLabel(t, S.limits) },
+    { key: 'ph',        label: 'pH Level',               dot: 'dot-blue',   unit: 'pH',  limitTxt: `Safe ${S.limits.ph.min}–${S.limits.ph.max} pH`,          descFn: ph => phLabel(ph) },
+    { key: 'tds',       label: 'Total Dissolved Solids', dot: 'dot-orange', unit: 'ppm', limitTxt: `Drinkable <= ${S.limits.tds.max} ppm`,                 descFn: tds => tdsLabel(tds, S.limits) },
+    { key: 'turbidity', label: 'Turbidity',              dot: 'dot-teal',   unit: 'NTU', limitTxt: `Clean <= ${Number(S.limits.turbidity.max).toFixed(2)} NTU`, descFn: t => turbLabel(t, S.limits) },
   ];
 }
 
@@ -252,22 +274,32 @@ function renderDashboard(incrementalIfMounted = false) {
 }
 
 function updateStatusBar(opts) {
-  const { overallWQI, stationIds } = opts || {};
+  const { overallWQI } = opts || {};
   const unacked = S.alerts.filter(a => !a.acknowledged);
-  const hasWarning = unacked.length > 0;
+  const overall = getOverallWaterStatus();
+  const isNotDrinkable = overall.hasData ? !overall.drinkable : unacked.length > 0;
+  const hasWarning = isNotDrinkable || unacked.length > 0;
 
-  document.getElementById('statusBadge').classList.toggle('hidden', !hasWarning);
+  const statusBadge = document.getElementById('statusBadge');
+  const statusBadgeText = document.getElementById('statusBadgeText');
+  if (statusBadge) statusBadge.classList.toggle('hidden', !hasWarning);
+  if (statusBadgeText) statusBadgeText.textContent = isNotDrinkable ? 'Not Drinkable' : 'Warning';
+
   const safePill = document.getElementById('safeStatusPill');
   const onlineStations = Object.values(S.stations).filter(isStationOnline).length;
-  safePill.style.display = (!hasWarning && onlineStations > 0) ? '' : 'none';
+  if (safePill) safePill.style.display = (!hasWarning && overall.hasData && (onlineStations > 0 || overall.drinkable)) ? '' : 'none';
 
   if (overallWQI !== null && overallWQI !== undefined) {
-    const label = overallWQI >= 90 ? 'Excellent' : overallWQI >= 70 ? 'Good' : overallWQI >= 50 ? 'Fair' : 'Poor';
-    document.getElementById('statusWQI').textContent    = `${overallWQI}`;
-    document.getElementById('statusLabel').textContent  = label;
+    const label = !overall.drinkable
+      ? 'Not Drinkable'
+      : (overallWQI >= 90 ? 'Excellent · Drinkable' : overallWQI >= 70 ? 'Good · Drinkable' : overallWQI >= 50 ? 'Fair' : 'Not Drinkable');
+    document.getElementById('statusWQI').textContent   = `${overallWQI}`;
+    document.getElementById('statusLabel').textContent = label;
   } else {
     document.getElementById('statusWQI').textContent   = '—';
-    document.getElementById('statusLabel').textContent = '—';
+    document.getElementById('statusLabel').textContent = overall.hasData
+      ? (overall.drinkable ? 'Drinkable' : 'Not Drinkable')
+      : '—';
   }
 
   updateTopBarStatus();
@@ -319,7 +351,7 @@ function renderSensorCards() {
     </div>
     <span class="${safe ? 'safe-badge' : 'unsafe-badge'}" id="badge-${sid}-${key}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-      ${safe ? 'Safe' : 'Warning'}
+      ${safe ? 'Drinkable' : 'Not Drinkable'}
     </span>
   </div>
   <div class="sensor-limit">${limitTxt}</div>
@@ -381,7 +413,7 @@ function updateSensorCard(sid, key, reading) {
   if (badgeEl) {
     const safe = val !== undefined ? safeStatus(key, val, S.limits) : true;
     badgeEl.className = safe ? 'safe-badge' : 'unsafe-badge';
-    badgeEl.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> ${safe ? 'Safe' : 'Warning'}`;
+    badgeEl.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg> ${safe ? 'Drinkable' : 'Not Drinkable'}`;
   }
 
   // Update condition pill
@@ -421,22 +453,47 @@ function updateSensorCard(sid, key, reading) {
 
 // ─── Gauge ────────────────────────────────────────────────────────
 function renderGauge(wqi) {
-  const canvas = document.getElementById('gaugeCanvas');
-  const valEl  = document.getElementById('gaugeValue');
-  const lblEl  = document.getElementById('gaugeLabel');
+  const canvas   = document.getElementById('gaugeCanvas');
+  const valEl    = document.getElementById('gaugeValue');
+  const lblEl    = document.getElementById('gaugeLabel');
+  const reasonEl = document.getElementById('overallVerdictReason');
   if (!canvas) return;
+
+  const overall = getOverallWaterStatus();
+
+  if (reasonEl) {
+    if (!overall.hasData) {
+      reasonEl.className = 'overall-verdict-reason empty';
+      reasonEl.textContent = 'Waiting for sensor readings...';
+    } else if (overall.drinkable) {
+      reasonEl.className = 'overall-verdict-reason';
+      reasonEl.textContent = 'Drinkable — pH, TDS and turbidity are within safe limits';
+    } else {
+      reasonEl.className = 'overall-verdict-reason unsafe';
+      reasonEl.textContent = `Not Drinkable — ${overall.issues.join(' · ')}`;
+    }
+  }
 
   if (wqi === null || wqi === undefined) {
     valEl.textContent = '—';
-    lblEl.textContent = '—';
-    drawGauge(canvas, 0, '—');
+    lblEl.textContent = overall.hasData ? (overall.drinkable ? 'Drinkable' : 'Not Drinkable') : '—';
+    lblEl.className = overall.hasData
+      ? `gauge-label ${overall.drinkable ? 'good' : 'poor'}`
+      : 'gauge-label';
+    drawGauge(canvas, overall.hasData && !overall.drinkable ? 35 : 0, lblEl.textContent);
     return;
   }
 
-  const label = wqi >= 90 ? 'Excellent' : wqi >= 70 ? 'Good' : wqi >= 50 ? 'Fair' : 'Poor';
+  const label = !overall.drinkable
+    ? 'Not Drinkable'
+    : (wqi >= 90 ? 'Excellent · Drinkable' : wqi >= 70 ? 'Good · Drinkable' : wqi >= 50 ? 'Fair' : 'Not Drinkable');
+  const toneClass = !overall.drinkable
+    ? 'poor'
+    : (wqi >= 90 ? 'excellent' : wqi >= 70 ? 'good' : wqi >= 50 ? 'fair' : 'poor');
+
   valEl.textContent = wqi;
   lblEl.textContent = label;
-  lblEl.className = `gauge-label`;
+  lblEl.className = `gauge-label ${toneClass}`;
   drawGauge(canvas, wqi, label);
 }
 
@@ -561,7 +618,7 @@ function renderHistoryTable() {
   <td>${r.turbidity !== undefined ? r.turbidity.toFixed(2) : '—'}</td>
   <td>${r.temperature !== undefined ? r.temperature : '—'}</td>
   <td>${r.wqi !== undefined ? r.wqi : '—'}</td>
-  <td><span class="status-badge ${r.label || ''}">${r.label || '—'}</span></td>
+  <td><span class="status-badge ${(r.label || '').replace(/\s+/g, '-')}">${r.label || '—'}</span></td>
 </tr>`).join('');
 }
 
@@ -810,10 +867,14 @@ function handleMessage(msg) {
 
 // ─── Settings ─────────────────────────────────────────────────────
 function saveSettings() {
-  S.limits.ph.min        = parseFloat(document.getElementById('set-ph-min').value)   || 6.5;
-  S.limits.ph.max        = parseFloat(document.getElementById('set-ph-max').value)   || 8.5;
-  S.limits.tds.max       = parseFloat(document.getElementById('set-tds-max').value)  || 500;
-  S.limits.turbidity.max = parseFloat(document.getElementById('set-turb-max').value) || 1.0;
+  const phMin  = parseFloat(document.getElementById('set-ph-min').value);
+  const phMax  = parseFloat(document.getElementById('set-ph-max').value);
+  const tdsMax = parseFloat(document.getElementById('set-tds-max').value);
+  const turbMax = parseFloat(document.getElementById('set-turb-max').value);
+  S.limits.ph.min        = Number.isNaN(phMin)   ? 6.5  : phMin;
+  S.limits.ph.max        = Number.isNaN(phMax)   ? 8.5  : phMax;
+  S.limits.tds.max       = Number.isNaN(tdsMax)  ? 200  : tdsMax;
+  S.limits.turbidity.max = Number.isNaN(turbMax) ? 0.40 : turbMax;
   renderDashboard(false);
   alert('Settings saved (applies to this session only).');
 }

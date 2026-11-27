@@ -390,13 +390,40 @@ body {
 .gauge-value  { font-size: 42px; font-weight: 800; color: var(--gray-900); line-height: 1; }
 .gauge-unit   { font-size: 11px; color: var(--gray-400); margin-top: 2px; }
 .gauge-label  {
-  font-size: 12px; font-weight: 600;
+  font-size: 12px; font-weight: 700;
   color: var(--green-600);
   margin-top: 6px;
   background: var(--green-50);
   border-radius: 9999px;
   padding: 2px 12px;
   display: inline-block;
+  white-space: nowrap;
+}
+.gauge-label.poor { background: var(--red-50);   color: var(--red-500);   border: 1px solid #fecaca; }
+.gauge-label.fair { background: var(--amber-50); color: var(--amber-600); border: 1px solid #fde68a; }
+.gauge-label.good { background: var(--blue-50);  color: var(--blue-600);  border: 1px solid var(--blue-100); }
+.gauge-label.excellent { background: var(--green-50); color: var(--green-600); border: 1px solid #bbf7d0; }
+
+.overall-verdict-reason {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  background: var(--green-50);
+  color: var(--green-600);
+  border: 1px solid #bbf7d0;
+}
+.overall-verdict-reason.unsafe {
+  background: var(--red-50);
+  color: var(--red-500);
+  border-color: #fecaca;
+}
+.overall-verdict-reason.empty {
+  background: var(--gray-50);
+  color: var(--gray-400);
+  border-color: var(--gray-200);
 }
 
 /* ─── Alerts Card ────────────────────────────────────────────── */
@@ -535,10 +562,11 @@ body {
   font-size: 11px;
   font-weight: 600;
 }
-.status-badge.Excellent { background:#f0fdf4; color:#16a34a; }
-.status-badge.Good      { background:#eff6ff; color:#1d4ed8; }
-.status-badge.Fair      { background:#fffbeb; color:#d97706; }
-.status-badge.Poor      { background:#fef2f2; color:#dc2626; }
+.status-badge.Excellent     { background:#f0fdf4; color:#16a34a; }
+.status-badge.Good          { background:#eff6ff; color:#1d4ed8; }
+.status-badge.Fair          { background:#fffbeb; color:#d97706; }
+.status-badge.Poor,
+.status-badge.Not-Drinkable { background:#fef2f2; color:#dc2626; }
 
 /* ─── Settings ───────────────────────────────────────────────── */
 .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }

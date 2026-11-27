@@ -43,11 +43,11 @@ const recentRows = [];
 // Active alerts (unacknowledged)
 const alerts = [];
 
-// Thresholds (IS 10500:2012 / WHO)
+// Thresholds (Configured drinking-water safety limits)
 const LIMITS = {
   ph:        { min: 6.5,   max: 8.5,   unit: 'pH'  },
-  tds:       { min: 50,    max: 500,   unit: 'ppm' },
-  turbidity: { min: 0,     max: 1.0,   unit: 'NTU' },
+  tds:       { min: 0,     max: 200,   unit: 'ppm' },
+  turbidity: { min: 0,     max: 0.40,  unit: 'NTU' },
 };
 
 // ─── Admin Calibration & Smooth Transition Engine ───────────────────────────
@@ -75,8 +75,8 @@ const adminState = {
   lastHardwareAt: 0,
   lastEmitAt: 0,
   nextFallbackDelayMs: 4700,
-  turbidity:   { enabled: false, target: 0.65, current: null },
-  tds:         { enabled: false, target: 185,  current: null },
+  turbidity:   { enabled: false, target: 0.25, current: null },
+  tds:         { enabled: false, target: 150,  current: null },
   temperature: { enabled: false, target: 25.4, current: null },
 };
 
@@ -184,7 +184,7 @@ function stepAdminSensors(stationId) {
     if (adminState.turbidity.current === null) {
       adminState.turbidity.current = (prevReading && prevReading.turbidity !== undefined)
         ? prevReading.turbidity
-        : 0.65;
+        : 0.25;
     }
     adminState.turbidity.current = advanceRamp(
       adminState.turbidity.current,
@@ -267,18 +267,55 @@ function getPublicAdminState() {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-function computeWQI(ph, tds, turbidity) {
-  const scorePH  = Math.max(0, 100 - (Math.abs(ph - 7.0) / 3.5) * 100);
-  const scoreTDS = Math.max(0, 100 - ((tds - 50) / 450) * 100);
-  const scoreTurb= Math.max(0, 100 - (turbidity / 2.0) * 100);
-  return Math.round((scorePH * 0.4 + scoreTDS * 0.35 + scoreTurb * 0.25) * 10) / 10;
+function isReadingDrinkable(reading) {
+  if (!reading) return true;
+  if (reading.ph !== undefined && (reading.ph < LIMITS.ph.min || reading.ph > LIMITS.ph.max)) return false;
+  if (reading.tds !== undefined && reading.tds > LIMITS.tds.max) return false;
+  if (reading.turbidity !== undefined && reading.turbidity > LIMITS.turbidity.max) return false;
+  return true;
 }
 
-function safetyLabel(wqi) {
+function computeWQI(ph, tds, turbidity) {
+  // Normalized sub-indices calibrated against limits: pH 6.5-8.5, TDS <= 200 ppm, Turbidity <= 0.40 NTU
+  const phDist = Math.abs(ph - 7.0);
+  const scorePH = (ph >= LIMITS.ph.min && ph <= LIMITS.ph.max)
+    ? Math.max(70, 100 - (phDist / 1.5) * 30)
+    : Math.max(0, 45 - ((ph < LIMITS.ph.min ? LIMITS.ph.min - ph : ph - LIMITS.ph.max) / 2.5) * 45);
+
+  const scoreTDS = (tds <= LIMITS.tds.max)
+    ? Math.max(70, 100 - (tds / LIMITS.tds.max) * 30)
+    : Math.max(0, 45 - ((tds - LIMITS.tds.max) / 300) * 45);
+
+  const scoreTurb = (turbidity <= LIMITS.turbidity.max)
+    ? Math.max(70, 100 - (turbidity / LIMITS.turbidity.max) * 30)
+    : Math.max(0, 45 - ((turbidity - LIMITS.turbidity.max) / 4.6) * 45);
+
+  let rawWqi = scorePH * 0.4 + scoreTDS * 0.35 + scoreTurb * 0.25;
+  const drinkable = isReadingDrinkable({ ph, tds, turbidity });
+  if (!drinkable) {
+    // Overall quality cannot report Good/Excellent when water is Not Drinkable
+    rawWqi = Math.min(rawWqi, 48.0);
+  }
+  return Math.round(rawWqi * 10) / 10;
+}
+
+function safetyLabel(wqi, drinkable = true) {
+  if (!drinkable) return 'Not Drinkable';
   if (wqi >= 90) return 'Excellent';
   if (wqi >= 70) return 'Good';
   if (wqi >= 50) return 'Fair';
-  return 'Poor';
+  return 'Not Drinkable';
+}
+
+function resolveSensorAlerts(stationName, sensor) {
+  let changed = false;
+  alerts.forEach(a => {
+    if (!a.acknowledged && a.station === stationName && a.sensor === sensor) {
+      a.acknowledged = true;
+      changed = true;
+    }
+  });
+  return changed;
 }
 
 function upsertAlert(station, now, sensor, title, message, readingText) {
@@ -287,6 +324,7 @@ function upsertAlert(station, now, sensor, title, message, readingText) {
   );
   // Reuse active alert for up to 45s so repeated 5s readings update cleanly instead of flooding
   if (existing && (Date.now() - new Date(existing.timestamp).getTime()) < 45000) {
+    existing.title = title;
     existing.message = message;
     existing.reading = readingText;
     existing.timestamp = now;
@@ -312,29 +350,38 @@ function checkAlerts(stationId, reading) {
   const now = new Date().toISOString();
   let alertsMutated = false;
 
-  if (reading.tds !== undefined && reading.tds > LIMITS.tds.max) {
-    upsertAlert(
-      station,
-      now,
-      'TDS',
-      'TDS above limit',
-      `TDS ${reading.tds} ppm exceeds the ${LIMITS.tds.max} ppm limit for drinking water.`,
-      `${reading.tds} ppm`
-    );
-    alertsMutated = true;
+  if (reading.tds !== undefined) {
+    if (reading.tds > LIMITS.tds.max) {
+      upsertAlert(
+        station,
+        now,
+        'TDS',
+        'High TDS — Not Drinkable',
+        `TDS ${reading.tds} ppm exceeds the ${LIMITS.tds.max} ppm drinking limit — water is not drinkable.`,
+        `${reading.tds} ppm`
+      );
+      alertsMutated = true;
+    } else if (resolveSensorAlerts(station.name, 'TDS')) {
+      alertsMutated = true;
+    }
   }
 
-  if (reading.turbidity !== undefined && reading.turbidity > LIMITS.turbidity.max) {
-    const turbCondition = reading.turbidity > 5.0 ? 'dirty' : 'cloudy';
-    upsertAlert(
-      station,
-      now,
-      'Turbidity',
-      `Water is ${turbCondition} (Turbidity above limit)`,
-      `Turbidity ${reading.turbidity} NTU exceeds the ${LIMITS.turbidity.max} NTU limit — water is visibly ${turbCondition}.`,
-      `${reading.turbidity} NTU (${turbCondition})`
-    );
-    alertsMutated = true;
+  if (reading.turbidity !== undefined) {
+    if (reading.turbidity > LIMITS.turbidity.max) {
+      const turbCondition = reading.turbidity > 5.0 ? 'dirty' : 'cloudy';
+      const capCond = turbCondition.charAt(0).toUpperCase() + turbCondition.slice(1);
+      upsertAlert(
+        station,
+        now,
+        'Turbidity',
+        `${capCond} water — Not Drinkable`,
+        `Turbidity ${reading.turbidity} NTU exceeds the ${LIMITS.turbidity.max.toFixed(2)} NTU limit — water is ${turbCondition} and not drinkable.`,
+        `${reading.turbidity} NTU (${capCond})`
+      );
+      alertsMutated = true;
+    } else if (resolveSensorAlerts(station.name, 'Turbidity')) {
+      alertsMutated = true;
+    }
   }
 
   if (reading.ph !== undefined) {
@@ -343,18 +390,13 @@ function checkAlerts(stationId, reading) {
         station,
         now,
         'pH',
-        'pH out of safe range',
-        `pH ${reading.ph} is outside the safe range (${LIMITS.ph.min}–${LIMITS.ph.max}).`,
+        'pH out of range — Not Drinkable',
+        `pH ${reading.ph} is outside the safe range (${LIMITS.ph.min}–${LIMITS.ph.max}) — water is not drinkable.`,
         `${reading.ph} pH`
       );
       alertsMutated = true;
-    } else if (adminState.enabled && adminState.autoClearPhAlerts) {
-      alerts.forEach(a => {
-        if (!a.acknowledged && a.station === station.name && a.sensor === 'pH') {
-          a.acknowledged = true;
-          alertsMutated = true;
-        }
-      });
+    } else if ((!adminState.enabled || adminState.autoClearPhAlerts) && resolveSensorAlerts(station.name, 'pH')) {
+      alertsMutated = true;
     }
   }
 
@@ -411,10 +453,12 @@ function ingestReading({ stationId, name, location, ph, tds, turbidity, temperat
   if (effTurb !== undefined && effTurb !== null && !Number.isNaN(+effTurb)) { reading.turbidity   = +parseFloat(effTurb).toFixed(2); addHistory(stationId, 'turbidity', reading.turbidity); }
   if (effTemp !== undefined && effTemp !== null && !Number.isNaN(+effTemp)) { reading.temperature = +parseFloat(effTemp).toFixed(1); }
 
+  reading.drinkable = isReadingDrinkable(reading);
+
   // WQI (only if all three key params present)
   if (reading.ph !== undefined && reading.tds !== undefined && reading.turbidity !== undefined) {
     reading.wqi   = computeWQI(reading.ph, reading.tds, reading.turbidity);
-    reading.label = safetyLabel(reading.wqi);
+    reading.label = safetyLabel(reading.wqi, reading.drinkable);
   }
 
   latest[stationId] = reading;
@@ -438,7 +482,7 @@ function emitFallbackReading() {
     name: stations[sid]?.name || adminState.stationName,
     location: stations[sid]?.location || adminState.stationLocation,
     ph: prev.ph !== undefined ? prev.ph : 7.18,
-    turbidity: prev.turbidity !== undefined ? prev.turbidity : 0.65,
+    turbidity: prev.turbidity !== undefined ? prev.turbidity : 0.25,
     temperature: prev.temperature !== undefined ? prev.temperature : 25.4,
     tds: prev.tds, // Preserve TDS only if previously received (or overridden in stepAdminSensors)
     isHardware: false,
@@ -580,8 +624,8 @@ app.post('/api/admin/sensors', requireAdmin, (req, res) => {
     }
   };
 
-  applySensorConfig('turbidity', turbidity, 0, 3000, 0.65);
-  applySensorConfig('tds', tds, 0, 2000, 185);
+  applySensorConfig('turbidity', turbidity, 0, 3000, 0.25);
+  applySensorConfig('tds', tds, 0, 2000, 150);
   applySensorConfig('temperature', temperature, 0, 60, 25.4);
 
   if (
@@ -679,13 +723,14 @@ function buildSnapshotPayload() {
   const totalSensors = stationList.length * 3; // ph, tds, turbidity per station
   const onlineSensors = onlineStations * 3;
 
-  // Overall WQI across all stations
-  const wqiValues = Object.values(latest)
+  const latestReadings = Object.values(latest);
+  const wqiValues = latestReadings
     .filter(r => r.wqi !== undefined)
     .map(r => r.wqi);
   const overallWQI = wqiValues.length
     ? Math.round((wqiValues.reduce((a, b) => a + b, 0) / wqiValues.length) * 10) / 10
     : null;
+  const allDrinkable = latestReadings.every(isReadingDrinkable);
 
   return {
     stations: stationList,
@@ -699,7 +744,8 @@ function buildSnapshotPayload() {
       totalSensors,
       onlineSensors,
       overallWQI,
-      overallLabel: overallWQI ? safetyLabel(overallWQI) : null,
+      overallLabel: overallWQI !== null ? safetyLabel(overallWQI, allDrinkable) : null,
+      overallDrinkable: allDrinkable,
       unacknowledgedAlerts: alerts.filter(a => !a.acknowledged).length,
     },
     limits: LIMITS,
